@@ -27,9 +27,11 @@ module Cardano.Node.Client.E2E.NodeDiesWithLauncherSpec (
 
 import Cardano.Node.Client.E2E.Devnet (withCardanoNode)
 import Cardano.Node.Client.E2E.OwnedProcess (
+    Hooks (..),
     OwnedProcess,
     ParentDeath (..),
     defaultParentDeath,
+    noHooks,
     spawnOwnedUsing,
     spawnOwnedWith,
     stopOwned,
@@ -42,7 +44,7 @@ import Data.Char (isDigit)
 import Data.Function ((&))
 import Data.List (isInfixOf)
 import System.Directory (doesDirectoryExist, doesFileExist, listDirectory)
-import System.Environment (getEnvironment, getExecutablePath)
+import System.Environment (getEnv, getEnvironment, getExecutablePath)
 import System.FilePath ((</>))
 import System.IO (Handle, IOMode (WriteMode), openFile)
 import System.IO.Temp (withSystemTempDirectory)
@@ -58,6 +60,10 @@ import System.Process (
 import System.Timeout (timeout)
 import Test.Hspec (Spec, describe, it, pendingWith, shouldBe)
 
+-- | The file the helper's command creates if it runs.
+markerVariable :: String
+markerVariable = "NODE_CLIENTS_OWNED_PROCESS_MARKER"
+
 -- | The environment variable that turns this binary into the helper; its value says what the helper holds.
 holdVariable :: String
 holdVariable = "NODE_CLIENTS_OWNED_PROCESS_HELPER"
@@ -71,8 +77,16 @@ hold what = case what of
         gDir <- genesisDir
         withCardanoNode gDir $ \_ _ -> forever (threadDelay 1_000_000)
     "signal" -> holdSleep (ParentDeathSignal 9)
+    "startup" -> holdStarting 5_000_000
+    "startup-stuck" -> holdStarting 600_000_000
     _ -> holdSleep ParentWatcher
   where
+    -- a guardian that takes this long to be ready: the window in which the launcher is lost
+    holdStarting microseconds = do
+        marker <- getEnv markerVariable
+        devNull <- openFile "/dev/null" WriteMode
+        void (spawnOwnedUsing ParentWatcher noHooks{inGuardian = threadDelay microseconds} "touch" [marker] devNull)
+        forever (threadDelay 1_000_000)
     holdSleep strategy = do
         devNull <- openFile "/dev/null" WriteMode
         void (spawnOwnedWith strategy "sleep" ["300"] devNull)
@@ -97,10 +111,20 @@ spec = do
             -- a process group leader may not create a session: the child is made one first
             refusedBefore
                 ( \devNull marker ->
-                    spawnOwnedUsing defaultParentDeath (getProcessID >>= void . createProcessGroupFor) "touch" [marker] devNull
+                    spawnOwnedUsing defaultParentDeath noHooks{inChild = getProcessID >>= void . createProcessGroupFor} "touch" [marker] devNull
                 )
         it "an unavailable command is still reported to the caller" $
             refusedBefore (\devNull _ -> spawnOwnedWith defaultParentDeath "no-such-command-anywhere" [] devNull)
+        it "a guardian whose setup fails is reported to the caller and the command is not started" $
+            refusedBefore
+                ( \devNull marker ->
+                    spawnOwnedUsing ParentWatcher noHooks{inGuardian = threadDelay 1_000_000 >> ioError (userError "guardian setup refused")} "touch" [marker] devNull
+                )
+        it "a guardian that cannot be forked is reported to the caller and the command is not started" $
+            refusedBefore
+                ( \devNull marker ->
+                    spawnOwnedUsing ParentWatcher noHooks{beforeGuardian = threadDelay 1_000_000 >> ioError (userError "fork refused")} "touch" [marker] devNull
+                )
         it "the same call with the platform's mechanism starts the command" $
             withSystemTempDirectory "owned-setup" $ \root -> do
                 let marker = root </> "started"
@@ -109,6 +133,49 @@ spec = do
                 appeared <- untilTrue 10 (doesFileExist marker)
                 stopOwned owned
                 appeared `shouldBe` True
+
+    describe "a launcher lost while its command is starting" $ do
+        it "the command never runs and nothing is left" $ lostDuringStart "startup" False
+        it "the command runs once supervision is established (control)" $ lostDuringStart "startup" True
+        it "with a guardian that never becomes ready the child ends by itself and the command never runs" $
+            lostDuringStart "startup-stuck" False
+
+{- | Start the helper whose guardian is slow to be ready. With the launcher lost in that window the command must never run and every process must go; the
+control lets the startup finish first and requires the command to run, so that the marker can show a command that ran.
+-}
+lostDuringStart :: String -> Bool -> IO ()
+lostDuringStart helperMode letItFinish = needingProc $
+    withSystemTempDirectory "owned-start" $ \root -> do
+        let marker = root </> "started"
+        exe <- getExecutablePath
+        environment <- getEnvironment
+        let overridden = ["TMPDIR", holdVariable, markerVariable]
+        (_, _, _, helper) <-
+            createProcess
+                (proc exe [])
+                    { env =
+                        Just
+                            ( [("TMPDIR", root), (holdVariable, helperMode), (markerVariable, marker)]
+                                <> filter ((`notElem` overridden) . fst) environment
+                            )
+                    }
+        helperPid <- getPid helper
+        let others = filter (\p -> Just (fromIntegral p) /= helperPid) <$> naming root
+            sweep = naming root >>= \pids -> forM_ pids (try' . signalProcess sigKILL . fromIntegral)
+            lose = do
+                started <- untilTrue 60 (not . null <$> others)
+                ran <- if letItFinish then untilTrue 30 (doesFileExist marker) else pure False
+                forM_ helperPid (try' . signalProcess sigKILL)
+                void (waitForProcess helper)
+                -- the stuck guardian is not expected to go by itself: only the child must, so one process may remain
+                gone <- untilTrue 15 ((<= (if helperMode == "startup-stuck" then 1 else 0)) . length <$> naming root)
+                ranAfter <- doesFileExist marker
+                pure (started, ran, gone, ranAfter)
+        (started, ran, gone, ranAfter) <- lose `finally` sweep
+        (started, gone, if letItFinish then ran else not ranAfter) `shouldBe` (True, True, True)
+  where
+    try' :: IO () -> IO ()
+    try' action = void (try action :: IO (Either IOException ()))
 
 {- | Run the launch and require that it raises an 'IOException' naming the command, that the command did not run (no file at the marker), and that
 the failed launch left no child of this process behind, not even an unreaped one.
