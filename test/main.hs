@@ -1,6 +1,7 @@
 module Main (main) where
 
-import Test.Hspec (hspec)
+import System.Environment (lookupEnv)
+import Test.Hspec (Spec, hspec)
 
 import Cardano.Node.Client.E2E.AssetDisclosureSpec qualified as AssetDisclosureSpec
 import Cardano.Node.Client.E2E.AssetQuerySpec qualified as AssetQuerySpec
@@ -11,13 +12,21 @@ import Cardano.Node.Client.E2E.GovernanceEnactmentSpec qualified as GovernanceEn
 import Cardano.Node.Client.E2E.HorizonSpec qualified as HorizonSpec
 import Cardano.Node.Client.E2E.Issue97ReproSpec qualified as Issue97ReproSpec
 import Cardano.Node.Client.E2E.N2CFullSpec qualified as N2CFullSpec
+import Cardano.Node.Client.E2E.NodeDiesWithLauncherSpec qualified as NodeDiesWithLauncherSpec
 import Cardano.Node.Client.E2E.PV11GovernanceSpec qualified as PV11GovernanceSpec
 import Cardano.Node.Client.E2E.ProviderSpec qualified as ProviderSpec
 import Cardano.Node.Client.E2E.RestartHookSpec qualified as RestartHookSpec
 import Cardano.Node.Client.E2E.UTxOIndexerReconnectSpec qualified as UTxOIndexerReconnectSpec
 
 main :: IO ()
-main = hspec $ do
+main = do
+    helper <- lookupEnv NodeDiesWithLauncherSpec.holdNodeVariable
+    case helper of
+        Just _ -> NodeDiesWithLauncherSpec.holdNode
+        Nothing -> hspec specs
+
+specs :: Spec
+specs = do
     ProviderSpec.spec
     ChainSyncSpec.spec
     N2CFullSpec.spec
@@ -31,3 +40,4 @@ main = hspec $ do
     GovernanceEnactmentSpec.spec
     DevnetIsolationSpec.spec
     RestartHookSpec.spec
+    NodeDiesWithLauncherSpec.spec
