@@ -70,6 +70,7 @@ import Cardano.Ledger.Keys (
     signedDSIGN,
  )
 import Cardano.Ledger.TxIn (TxId (..))
+import Cardano.Node.Client.E2E.OwnedProcess (OwnedProcess, spawnOwned, stopOwned)
 import Cardano.Node.Client.Ledger (ConwayTx)
 import Cardano.Node.Client.N2C.Probe (
     defaultProbeConfig,
@@ -84,7 +85,7 @@ import Control.Exception (
     try,
     uninterruptibleMask_,
  )
-import Control.Monad (unless, void)
+import Control.Monad (unless)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BS8
@@ -130,15 +131,6 @@ import System.IO (
  )
 import System.IO.Error (isAlreadyExistsError)
 import System.Posix.Files (ownerReadMode, setFileMode)
-import System.Process (
-    CreateProcess (..),
-    ProcessHandle,
-    StdStream (..),
-    createProcess,
-    proc,
-    terminateProcess,
-    waitForProcess,
- )
 
 {- | Run a @cardano-node@ subprocess using the
 genesis files from @srcGenesis@. The callback
@@ -270,8 +262,7 @@ withRestartableNode srcGenesis action = do
                 readIORef npRef
                     >>= traverse_
                         ( \(ph, logH) -> do
-                            terminateProcess ph
-                            void (waitForProcess ph)
+                            stopOwned ph
                             hClose logH
                             writeIORef npRef Nothing
                         )
@@ -429,7 +420,7 @@ replaceSubstring needle replacement content =
 
 -- | Launch @cardano-node run@ as a subprocess.
 launchNode ::
-    FilePath -> Handle -> IO ProcessHandle
+    FilePath -> Handle -> IO OwnedProcess
 launchNode tmpDir logH = do
     let keysDir = tmpDir </> "delegate-keys"
         args =
@@ -449,13 +440,7 @@ launchNode tmpDir logH = do
             , "--shelley-operational-certificate"
             , keysDir </> "delegate1.opcert"
             ]
-        cp =
-            (proc "cardano-node" args)
-                { std_out = UseHandle logH
-                , std_err = UseHandle logH
-                }
-    (_, _, _, ph) <- createProcess cp
-    pure ph
+    spawnOwned "cardano-node" args logH
 
 -- | Print the last 50 lines of the node log.
 dumpNodeLog :: FilePath -> IO ()
