@@ -38,8 +38,8 @@ import Cardano.Node.Client.E2E.OwnedProcess (
  )
 import Cardano.Node.Client.E2E.Setup (genesisDir)
 import Control.Concurrent (threadDelay)
-import Control.Exception (IOException, finally, try)
-import Control.Monad (filterM, forM, forM_, forever, void)
+import Control.Exception (IOException, bracket, finally, try)
+import Control.Monad (filterM, forM, forM_, forever, replicateM, void)
 import Data.Char (isDigit)
 import Data.List (isInfixOf, sort)
 import System.Directory (doesDirectoryExist, doesFileExist, listDirectory)
@@ -47,9 +47,11 @@ import System.Environment (getEnv, getEnvironment, getExecutablePath)
 import System.FilePath ((</>))
 import System.IO (Handle, IOMode (WriteMode), openFile)
 import System.IO.Temp (withSystemTempDirectory)
+import System.Posix.IO (closeFd, dup, stdError)
 import System.Posix.Process (createProcessGroupFor, getProcessID)
 import System.Posix.Resource (Resource (ResourceOpenFiles), ResourceLimit (ResourceLimit), ResourceLimits (..), getResourceLimit, setResourceLimit)
 import System.Posix.Signals (Signal, sigABRT, sigKILL, sigTERM, signalProcess)
+import System.Posix.Types (Fd)
 import System.Process (
     CreateProcess (..),
     createProcess,
@@ -134,7 +136,8 @@ spec = do
                 ( \devNull marker ->
                     spawnOwnedUsing ParentWatcher noHooks{beforeReadinessPipe = ioError (userError "readiness pipe refused")} "touch" [marker] devNull
                 )
-        it "descriptor exhaustion at every allocation point leaves no descriptor, no child and no command run" exhaustionSweep
+        it "descriptor exhaustion at every allocation point leaves no descriptor, no child and no command run" (exhaustionSweep False)
+        it "the same with free descriptor numbers below the highest one in use, as in a long-lived test process" (exhaustionSweep True)
         it "the same call with the platform's mechanism starts the command" $
             withSystemTempDirectory "owned-setup" $ \root -> do
                 let marker = root </> "started"
@@ -191,8 +194,8 @@ lostDuringStart helperMode letItFinish = needingProc $
 after the whole start has what it needs), and require of every round that the launch either started the command or raised an error naming the
 command, and that it left no descriptor open, no child (reaped or not) and, when it failed, no command run. The limit applies to the launch alone.
 -}
-exhaustionSweep :: IO ()
-exhaustionSweep = needingProc $ do
+exhaustionSweep :: Bool -> IO ()
+exhaustionSweep withGaps = needingProc $ withGapsInTable withGaps $ do
     original <- getResourceLimit ResourceOpenFiles
     outcomes <- forM [0 .. 9] $ \extra -> withSystemTempDirectory "owned-exhaust" $ \root -> do
         let marker = root </> "started"
@@ -200,9 +203,11 @@ exhaustionSweep = needingProc $ do
         devNull <- openFile "/dev/null" WriteMode
         inUse <- openDescriptors
         before <- childrenOfSelf
-        let ceiling' = fromIntegral (maximum inUse + 1 + extra)
+        let highest = maximum inUse
+            ceiling' = fromIntegral (highest + 1 + extra)
             limited = original{softLimit = ResourceLimit ceiling'}
-        launched <-
+        -- allocation takes the lowest free number: with free numbers below the highest in use the limit would never be reached, so they are occupied
+        launched <- bracket (occupyGaps highest) (mapM_ closeFd) $ \_ ->
             (setResourceLimit ResourceOpenFiles limited >> try (spawnOwnedWith ParentWatcher "touch" [marker] devNull))
                 `finally` setResourceLimit ResourceOpenFiles original
         started <- case launched :: Either IOException OwnedProcess of
@@ -255,6 +260,27 @@ unchanged process are equal.
 -}
 openDescriptors :: IO [Int]
 openDescriptors = sort . map read <$> listDirectory "/proc/self/fd"
+
+{- | Occupy every free descriptor number up to the highest one in use, so that the next allocation takes a number above it. The descriptors are duplicates
+of standard error, to be closed by the caller.
+-}
+occupyGaps :: Int -> IO [Fd]
+occupyGaps highest = go []
+  where
+    go occupied = do
+        fd <- dup stdError
+        if fromIntegral fd > highest then closeFd fd >> pure occupied else go (fd : occupied)
+
+{- | Leave free descriptor numbers below the highest one in use, as a long-lived test process (captured output, helper processes, earlier examples) does:
+forty are opened and the thirty lowest closed. The rest stay open while the action runs.
+-}
+withGapsInTable :: Bool -> IO a -> IO a
+withGapsInTable False action = action
+withGapsInTable True action = do
+    opened <- replicateM 40 (dup stdError)
+    let (low, high) = splitAt 30 opened
+    forM_ low closeFd
+    action `finally` forM_ high closeFd
 
 -- | The processes whose parent is this process, reaped or not.
 childrenOfSelf :: IO [Int]
