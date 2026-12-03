@@ -1,5 +1,6 @@
 {-# LANGUAGE CPP #-}
 {-# LANGUAGE NumericUnderscores #-}
+{-# LANGUAGE TupleSections #-}
 
 {- |
 Module      : Cardano.Node.Client.E2E.OwnedProcess
@@ -36,8 +37,9 @@ module Cardano.Node.Client.E2E.OwnedProcess (
 
 import Control.Concurrent (forkIO, forkOS, rtsSupportsBoundThreads, threadDelay)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar, tryPutMVar)
-import Control.Exception (BlockedIndefinitelyOnMVar (..), IOException, catch, try, uninterruptibleMask_)
+import Control.Exception (BlockedIndefinitelyOnMVar (..), IOException, SomeException, catch, mask_, onException, try, uninterruptibleMask_)
 import Control.Monad (forM_, forever, unless, void, when)
+import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, writeIORef)
 import Data.Maybe (isJust)
 import System.Exit (ExitCode (..))
 import System.IO (Handle, hClose, hGetChar, hGetContents', hPutStr, hWaitForInput)
@@ -120,6 +122,8 @@ shown to, and the start has windows (a slow guardian) in which the launcher itse
 data Hooks = Hooks
     { inChild :: IO ()
     -- ^ run in the child first, before its session is created
+    , beforeReadinessPipe :: IO ()
+    -- ^ run by the launching thread before the guardian's readiness pipe is created; a failure of it stands for a failed allocation
     , beforeGuardian :: IO ()
     -- ^ run by the launching thread before the guardian is forked; a failure of it stands for a failed fork
     , inGuardian :: IO ()
@@ -128,14 +132,73 @@ data Hooks = Hooks
 
 -- | No hooks.
 noHooks :: Hooks
-noHooks = Hooks{inChild = pure (), beforeGuardian = pure (), inGuardian = pure ()}
+noHooks = Hooks{inChild = pure (), beforeReadinessPipe = pure (), beforeGuardian = pure (), inGuardian = pure ()}
+
+{- | What one launch owns while it is starting: every descriptor it opened and every child it forked, each released at most once. They are released on
+every way the start can fail, an exception included, and forgotten only when the start has succeeded.
+-}
+newtype Ownership = Ownership (IORef [IO ()])
+
+newOwnership :: IO Ownership
+newOwnership = Ownership <$> newIORef []
+
+-- | Release everything still owned, most recent first; a failure of a release never hides the failure that caused it.
+releaseAll :: Ownership -> IO ()
+releaseAll (Ownership stack) = do
+    releases <- atomicModifyIORef' stack ([],)
+    forM_ releases (void . try @SomeException)
+
+-- | Forget everything owned: the start succeeded, the children now belong to the 'OwnedProcess'.
+keepAll :: Ownership -> IO ()
+keepAll (Ownership stack) = writeIORef stack []
+
+-- | A descriptor owned until it is closed or handed to a 'Handle'.
+data OwnedFd = OwnedFd
+    { ownedFd :: Fd
+    , closeOwned :: IO ()
+    -- ^ close it, once
+    , handOver :: IO Handle
+    -- ^ turn it into a handle, which closes it from now on
+    }
+
+ownFd :: Ownership -> Fd -> IO OwnedFd
+ownFd (Ownership stack) fd = do
+    open <- newIORef True
+    let closeOnce = do
+            wasOpen <- atomicModifyIORef' open (False,)
+            when wasOpen (closeFd fd)
+        convert = do
+            writeIORef open False
+            fdToHandle fd
+    modifyIORef' stack (closeOnce :)
+    pure OwnedFd{ownedFd = fd, closeOwned = closeOnce, handOver = convert}
+
+ownPipe :: Ownership -> IO (OwnedFd, OwnedFd)
+ownPipe ownership = do
+    (readEnd, writeEnd) <- createPipe
+    -- the first end is owned at once, so a failure to record the second cannot leak it
+    r <- ownFd ownership readEnd
+    w <- ownFd ownership writeEnd
+    pure (r, w)
+
+-- | A forked child, killed and reaped if the start fails.
+ownChild :: Ownership -> ProcessID -> IO ()
+ownChild (Ownership stack) child = do
+    live <- newIORef True
+    let killAndReapOnce = do
+            wasLive <- atomicModifyIORef' live (False,)
+            when wasLive $ do
+                void (try @IOException (signalProcess sigKILL child))
+                void (try @IOException (getProcessStatus True False child))
+    modifyIORef' stack (killAndReapOnce :)
 
 {- | Start @command@ with @args@ in a session of its own, with its standard output and error on the handle, to die when this process does by the given
 mechanism. The handle is given up to the child.
 
 The command runs only once its supervision is established: with a guardian, the child does its setup and then waits for a start signal that the launcher
 sends only after the guardian has reported itself ready; a child that sees its launcher gone or the signal pipe closed ends without running the command. A
-failure of the session, of the mechanism, of the guardian (fork or setup) or of the exec is raised here, and what had been started is killed and reaped.
+failure of the session, of the mechanism, of the guardian (fork or setup) or of the exec is raised here, as is any other failure of the start (descriptor
+exhaustion included), with its original message; whatever had been opened or started is released, killed and reaped.
 -}
 spawnOwnedUsing :: ParentDeath -> Hooks -> FilePath -> [String] -> Handle -> IO OwnedProcess
 spawnOwnedUsing strategy hooks command args logH = do
@@ -145,102 +208,95 @@ spawnOwnedUsing strategy hooks command args logH = do
     release <- newEmptyMVar
     let fork' = if rtsSupportsBoundThreads then forkOS else forkIO
         launch = do
+            ownership <- newOwnership
+            launchWith ownership `onException` releaseAll ownership
+        launchWith ownership = do
+            logOwned <- ownFd ownership logFd
             -- the child reports a failed setup or exec through this pipe, closed by the exec itself when it succeeds: an empty read is a started command
-            (reportR, reportW) <- createPipe
-            setFdOption reportW CloseOnExec True
+            (reportR, reportW) <- ownPipe ownership
+            setFdOption (ownedFd reportW) CloseOnExec True
             -- the start signal: the child runs the command only after a byte arrives here
-            (goR, goW) <- createPipe
-            pid <- forkProcess $ do
-                closeFd reportR
-                closeFd goW
-                outcome <- try @IOException $ do
-                    -- what the caller asked to be done in the child first; a failure of it, of the session or of the parent-death setup is reported like a failed exec
-                    inChild hooks
-                    void createSession
-                    case strategy of
-                        ParentDeathSignal signal -> setParentDeathSignal signal
-                        ParentWatcher -> pure ()
-                    -- the parent may have died between the fork and the setup: then nothing would ever signal this child
-                    now <- getParentProcessID
-                    when (now /= parent) (ioError (userError "the launcher ended before the command started"))
-                    case strategy of
-                        ParentWatcher -> waitForStart goR parent
-                        ParentDeathSignal _ -> closeFd goR
-                    void (dupTo logFd stdOutput)
-                    void (dupTo logFd stdError)
-                    closeFd logFd
-                    executeFile command True args Nothing :: IO ()
-                case outcome of
-                    Left e -> do
-                        reportHandle <- fdToHandle reportW
-                        hPutStr reportHandle (show e)
-                        hClose reportHandle
-                    Right () -> pure ()
-                exitImmediately (ExitFailure 127)
-            closeFd logFd
-            closeFd reportW
-            closeFd goR
-            let quietly :: IO () -> IO ()
-                quietly = void . try @IOException
-                reap target = quietly (void (getProcessStatus True False target))
-                killAndReap target = quietly (signalProcess sigKILL target) >> reap target
-                abort guardian message = do
-                    quietly (closeFd goW)
-                    killAndReap pid
-                    forM_ guardian killAndReap
-                    putMVar started (Left message)
-            supervision <- case strategy of
-                ParentDeathSignal _ -> quietly (closeFd goW) >> pure (Right Nothing)
-                ParentWatcher -> fmap Just <$> startGuardian parent pid reportR goW
-            case supervision of
-                Left (guardian, message) -> abort guardian message
-                Right guardian -> do
-                    -- supervision is established: let the command run
-                    quietly $ do
-                        goHandle <- fdToHandle goW
-                        hPutStr goHandle "G"
-                        hClose goHandle
-                    reportHandle <- fdToHandle reportR
-                    problem <- hGetContents' reportHandle
-                    hClose reportHandle
-                    if null problem
-                        then do
-                            putMVar started (Right (pid, guardian))
-                            -- the forking thread stays until the child is stopped: its end is the signal. A caller that drops its handle leaves this
-                            -- thread the only holder of the variable, which the runtime would end with BlockedIndefinitelyOnMVar and so kill the child:
-                            -- a dropped handle means the child lives as long as the launcher.
-                            takeMVar release `catch` \BlockedIndefinitelyOnMVar -> forever (threadDelay 3_600_000_000)
-                        else do
-                            reap pid
-                            forM_ guardian killAndReap
-                            putMVar started (Left problem)
-        failed e = void (tryPutMVar started (Left (show (e :: IOException))))
-        -- fork the guardian and wait until it reports itself ready: Left carries the guardian if one was forked
-        startGuardian launcher leader reportR goW = do
-            (readyR, readyW) <- createPipe
-            forked <- try @IOException (beforeGuardian hooks >> forkProcess (guardianMain launcher leader readyR readyW reportR goW))
-            case forked of
-                Left e -> do
-                    closeFd readyR
-                    closeFd readyW
-                    pure (Left (Nothing, "the guardian could not be started: " <> show e))
-                Right guardian -> do
-                    closeFd readyW
-                    readyHandle <- fdToHandle readyR
-                    answer <- hGetContents' readyHandle
-                    hClose readyHandle
-                    pure
-                        ( if answer == "R"
-                            then Right guardian
-                            else Left (Just guardian, "the guardian did not become ready: " <> answer)
-                        )
+            (goR, goW) <- ownPipe ownership
+            pid <- mask_ $ do
+                forked <- forkProcess $ do
+                    closeFd (ownedFd reportR)
+                    closeFd (ownedFd goW)
+                    outcome <- try @IOException $ do
+                        -- what the caller asked to be done in the child first; a failure of it, of the session or of the parent-death setup is reported like a failed exec
+                        inChild hooks
+                        void createSession
+                        case strategy of
+                            ParentDeathSignal signal -> setParentDeathSignal signal
+                            ParentWatcher -> pure ()
+                        -- the parent may have died between the fork and the setup: then nothing would ever signal this child
+                        now <- getParentProcessID
+                        when (now /= parent) (ioError (userError "the launcher ended before the command started"))
+                        case strategy of
+                            ParentWatcher -> waitForStart (ownedFd goR) parent
+                            ParentDeathSignal _ -> closeFd (ownedFd goR)
+                        void (dupTo logFd stdOutput)
+                        void (dupTo logFd stdError)
+                        closeFd logFd
+                        executeFile command True args Nothing :: IO ()
+                    case outcome of
+                        Left e -> do
+                            reportHandle <- fdToHandle (ownedFd reportW)
+                            hPutStr reportHandle (show e)
+                            hClose reportHandle
+                        Right () -> pure ()
+                    exitImmediately (ExitFailure 127)
+                ownChild ownership forked
+                pure forked
+            closeOwned logOwned
+            closeOwned reportW
+            closeOwned goR
+            guardian <- case strategy of
+                ParentDeathSignal _ -> closeOwned goW >> pure Nothing
+                ParentWatcher -> Just <$> startGuardian ownership parent pid reportR goW
+            -- supervision is established: let the command run
+            void . try @IOException $ do
+                goHandle <- handOver goW
+                hPutStr goHandle "G"
+                hClose goHandle
+            reportHandle <- handOver reportR
+            problem <- hGetContents' reportHandle
+            hClose reportHandle
+            if null problem
+                then do
+                    -- the children now belong to the owned process
+                    keepAll ownership
+                    putMVar started (Right (pid, guardian))
+                    -- the forking thread stays until the child is stopped: its end is the signal. A caller that drops its handle leaves this
+                    -- thread the only holder of the variable, which the runtime would end with BlockedIndefinitelyOnMVar and so kill the child:
+                    -- a dropped handle means the child lives as long as the launcher.
+                    takeMVar release `catch` \BlockedIndefinitelyOnMVar -> forever (threadDelay 3_600_000_000)
+                else do
+                    releaseAll ownership
+                    putMVar started (Left problem)
+        failed :: SomeException -> IO ()
+        failed e = void (tryPutMVar started (Left (show e)))
+        -- fork the guardian and wait until it reports itself ready; anything but readiness is raised, and the caller's cleanup releases what is owned
+        startGuardian ownership launcher leader reportR goW = do
+            beforeReadinessPipe hooks
+            (readyR, readyW) <- ownPipe ownership
+            beforeGuardian hooks
+            guardian <- mask_ $ do
+                forked <- forkProcess (guardianMain launcher leader readyR readyW reportR goW)
+                ownChild ownership forked
+                pure forked
+            closeOwned readyW
+            readyHandle <- handOver readyR
+            answer <- hGetContents' readyHandle
+            hClose readyHandle
+            unless (answer == "R") (ioError (userError ("the guardian did not become ready: " <> answer)))
+            pure guardian
         guardianMain launcher leader readyR readyW reportR goW = do
-            closeFd readyR
-            closeFd reportR
-            closeFd goW
+            closeFd (ownedFd readyR)
+            closeFd (ownedFd reportR)
+            closeFd (ownedFd goW)
             outcome <- try @IOException (void createSession >> inGuardian hooks)
             let tellLauncher message = do
-                    readyHandle <- fdToHandle readyW
+                    readyHandle <- fdToHandle (ownedFd readyW)
                     hPutStr readyHandle message
                     hClose readyHandle
             case outcome of

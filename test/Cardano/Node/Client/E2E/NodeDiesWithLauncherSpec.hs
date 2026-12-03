@@ -41,14 +41,14 @@ import Control.Concurrent (threadDelay)
 import Control.Exception (IOException, finally, try)
 import Control.Monad (filterM, forM, forM_, forever, void)
 import Data.Char (isDigit)
-import Data.Function ((&))
-import Data.List (isInfixOf)
+import Data.List (isInfixOf, sort)
 import System.Directory (doesDirectoryExist, doesFileExist, listDirectory)
 import System.Environment (getEnv, getEnvironment, getExecutablePath)
 import System.FilePath ((</>))
 import System.IO (Handle, IOMode (WriteMode), openFile)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.Process (createProcessGroupFor, getProcessID)
+import System.Posix.Resource (Resource (ResourceOpenFiles), ResourceLimit (ResourceLimit), ResourceLimits (..), getResourceLimit, setResourceLimit)
 import System.Posix.Signals (Signal, sigABRT, sigKILL, sigTERM, signalProcess)
 import System.Process (
     CreateProcess (..),
@@ -106,25 +106,35 @@ spec = do
     describe "the setup of an owned command" $ do
         it "a parent-death setup the kernel refuses is reported to the caller and the command is not started" $
             -- no signal has this number
-            refusedBefore (\devNull marker -> spawnOwnedWith (ParentDeathSignal 1000) "touch" [marker] devNull)
+            refusedBefore "" (\devNull marker -> spawnOwnedWith (ParentDeathSignal 1000) "touch" [marker] devNull)
         it "a session that cannot be created is reported to the caller and the command is not started" $
             -- a process group leader may not create a session: the child is made one first
             refusedBefore
+                ""
                 ( \devNull marker ->
                     spawnOwnedUsing defaultParentDeath noHooks{inChild = getProcessID >>= void . createProcessGroupFor} "touch" [marker] devNull
                 )
         it "an unavailable command is still reported to the caller" $
-            refusedBefore (\devNull _ -> spawnOwnedWith defaultParentDeath "no-such-command-anywhere" [] devNull)
+            refusedBefore "" (\devNull _ -> spawnOwnedWith defaultParentDeath "no-such-command-anywhere" [] devNull)
         it "a guardian whose setup fails is reported to the caller and the command is not started" $
             refusedBefore
+                ""
                 ( \devNull marker ->
                     spawnOwnedUsing ParentWatcher noHooks{inGuardian = threadDelay 1_000_000 >> ioError (userError "guardian setup refused")} "touch" [marker] devNull
                 )
         it "a guardian that cannot be forked is reported to the caller and the command is not started" $
             refusedBefore
+                ""
                 ( \devNull marker ->
                     spawnOwnedUsing ParentWatcher noHooks{beforeGuardian = threadDelay 1_000_000 >> ioError (userError "fork refused")} "touch" [marker] devNull
                 )
+        it "a readiness pipe that cannot be allocated is reported with its own message, and what was started is released" $
+            refusedBefore
+                "readiness pipe refused"
+                ( \devNull marker ->
+                    spawnOwnedUsing ParentWatcher noHooks{beforeReadinessPipe = ioError (userError "readiness pipe refused")} "touch" [marker] devNull
+                )
+        it "descriptor exhaustion at every allocation point leaves no descriptor, no child and no command run" exhaustionSweep
         it "the same call with the platform's mechanism starts the command" $
             withSystemTempDirectory "owned-setup" $ \root -> do
                 let marker = root </> "started"
@@ -177,24 +187,74 @@ lostDuringStart helperMode letItFinish = needingProc $
     try' :: IO () -> IO ()
     try' action = void (try action :: IO (Either IOException ()))
 
-{- | Run the launch and require that it raises an 'IOException' naming the command, that the command did not run (no file at the marker), and that
+{- | Lower the descriptor limit so that allocation fails one step further along at each round (the first round before anything is allocated, the last
+after the whole start has what it needs), and require of every round that the launch either started the command or raised an error naming the
+command, and that it left no descriptor open, no child (reaped or not) and, when it failed, no command run. The limit applies to the launch alone.
+-}
+exhaustionSweep :: IO ()
+exhaustionSweep = needingProc $ do
+    original <- getResourceLimit ResourceOpenFiles
+    outcomes <- forM [0 .. 9] $ \extra -> withSystemTempDirectory "owned-exhaust" $ \root -> do
+        let marker = root </> "started"
+        descriptors <- openDescriptors
+        devNull <- openFile "/dev/null" WriteMode
+        inUse <- openDescriptors
+        before <- childrenOfSelf
+        let ceiling' = fromIntegral (maximum inUse + 1 + extra)
+            limited = original{softLimit = ResourceLimit ceiling'}
+        launched <-
+            (setResourceLimit ResourceOpenFiles limited >> try (spawnOwnedWith ParentWatcher "touch" [marker] devNull))
+                `finally` setResourceLimit ResourceOpenFiles original
+        started <- case launched :: Either IOException OwnedProcess of
+            Right owned -> stopOwned owned >> pure True
+            Left _ -> pure False
+        threadDelay 300_000
+        ran <- doesFileExist marker
+        children <- filter (`notElem` before) <$> childrenOfSelf
+        after <- openDescriptors
+        let message = either show (const "") launched
+        pure
+            ( extra
+            , started
+            , started || "cannot start" `isInfixOf` message
+            , started || not ran
+            , children
+            , after == descriptors
+            )
+    let failures = [extra | (extra, _, named, notRun, children, closed) <- outcomes, not (named && notRun && null children && closed)]
+        refusedSome = any (\(_, started, _, _, _, _) -> not started) outcomes
+        startedSome = any (\(_, started, _, _, _, _) -> started) outcomes
+    (failures, refusedSome, startedSome) `shouldBe` ([], True, True)
+
+{- | Run the launch and require that it raises
+ an 'IOException' naming the command, that the command did not run (no file at the marker), and that
 the failed launch left no child of this process behind, not even an unreaped one.
 -}
-refusedBefore :: (Handle -> FilePath -> IO OwnedProcess) -> IO ()
-refusedBefore launch = needingProc $
+refusedBefore :: String -> (Handle -> FilePath -> IO OwnedProcess) -> IO ()
+refusedBefore original launch = needingProc $
     withSystemTempDirectory "owned-setup" $ \root -> do
         let marker = root </> "started"
+        descriptors <- openDescriptors
         devNull <- openFile "/dev/null" WriteMode
         before <- childrenOfSelf
         failure <- try (launch devNull marker)
         threadDelay 500_000
         started <- doesFileExist marker
         children <- filter (`notElem` before) <$> childrenOfSelf
-        ( either show (const "it started") (failure :: Either IOException OwnedProcess) & ("cannot start" `isInfixOf`)
+        after <- openDescriptors
+        let message = either show (const "it started") (failure :: Either IOException OwnedProcess)
+        ( "cannot start" `isInfixOf` message && original `isInfixOf` message
             , started
             , children
+            , after == descriptors
             )
-            `shouldBe` (True, False, [])
+            `shouldBe` (True, False, [], True)
+
+{- | The descriptors this process has open, by number. The listing itself holds one while it reads, the same one each time, so two listings of an
+unchanged process are equal.
+-}
+openDescriptors :: IO [Int]
+openDescriptors = sort . map read <$> listDirectory "/proc/self/fd"
 
 -- | The processes whose parent is this process, reaped or not.
 childrenOfSelf :: IO [Int]
