@@ -20,9 +20,9 @@ import Cardano.Node.Client.E2E.UTxOIndexerReconnectSpec qualified as UTxOIndexer
 
 main :: IO ()
 main = do
-    helper <- lookupEnv NodeDiesWithLauncherSpec.holdNodeVariable
+    helper <- lookupEnv NodeDiesWithLauncherSpec.holdVariable
     case helper of
-        Just _ -> NodeDiesWithLauncherSpec.holdNode
+        Just what -> NodeDiesWithLauncherSpec.hold what
         Nothing -> hspec specs
 
 specs :: Spec
