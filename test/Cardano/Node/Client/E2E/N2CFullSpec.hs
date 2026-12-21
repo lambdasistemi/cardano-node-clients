@@ -15,7 +15,7 @@ successful LSQ protocol-parameters query within a
 bounded window.
 
 LTxS is wired in but not exercised by this smoke test —
-the handshake at @NodeToClientV_20@ admits the
+the handshake at @NodeToClientV_23@ admits the
 mini-protocol either with the others or not at all, so
 the LTxS channel becoming usable falls out of the
 combined-mux working at all. End-to-end LTxS coverage
