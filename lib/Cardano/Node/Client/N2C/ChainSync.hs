@@ -133,7 +133,7 @@ runChainSyncN2C epochSlots magic socketPath app =
             (localSnocket ioManager)
             nullNetworkConnectTracers
             ( simpleSingletonVersions
-                NodeToClientV_20
+                NodeToClientV_23
                 NodeToClientVersionData
                     { networkMagic = magic
                     , query = False
