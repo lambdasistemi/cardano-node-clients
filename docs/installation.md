@@ -10,12 +10,12 @@ each [GitHub release](https://github.com/lambdasistemi/cardano-node-clients/rele
 - `utxo-indexer-<version>-x86_64-linux.rpm`
 - `utxo-indexer-<version>-x86_64-linux.SHA256SUMS`
 
-The AppImage is self-contained. The DEB and the RPM come with release 0.1.5.0
-and later; install one with:
+The AppImage is self-contained. Install the DEB or the RPM of release 0.1.4.0
+with:
 
 ```bash
-sudo dpkg -i utxo-indexer-0.1.5.0-x86_64-linux.deb
-sudo rpm -U --nosignature utxo-indexer-0.1.5.0-x86_64-linux.rpm
+sudo dpkg -i utxo-indexer-0.1.4.0-x86_64-linux.deb
+sudo rpm -U --nosignature utxo-indexer-0.1.4.0-x86_64-linux.rpm
 ```
 
 Only root can change what these packages install. An earlier package is
