@@ -31,6 +31,8 @@
       flake = false;
     };
     mkdocs.url = "github:paolino/dev-assets?dir=mkdocs";
+    # the commit is in flake.lock; Dependabot moves it, with the workflows' pins
+    dev-assets.url = "github:paolino/dev-assets";
     cardano-node = {
       url = "github:IntersectMBO/cardano-node/11.0.1";
     };
@@ -126,29 +128,27 @@
           sourceRevision =
             self.shortRev or (self.dirtyShortRev or "dirty");
           devArtifactVersion = "${packageVersion}-${sourceRevision}";
-          linuxReleasePackages = lib.optionalAttrs
-            pkgs.stdenv.isLinux
-            {
-              linux-release-artifacts =
-                import ./nix/linux-release.nix {
-                  inherit pkgs system packageVersion;
-                  executableName = "utxo-indexer";
-                  package = components.exes.utxo-indexer;
-                  bundlers = inputs.bundlers;
-                };
-              linux-dev-release-artifacts =
-                import ./nix/linux-release.nix {
-                  inherit pkgs system packageVersion;
-                  artifactVersion = devArtifactVersion;
-                  executableName = "utxo-indexer";
-                  package = components.exes.utxo-indexer;
-                  bundlers = inputs.bundlers;
-                };
-              linux-artifact-smoke =
-                import ./nix/linux-artifact-smoke.nix {
-                  inherit pkgs system;
-                };
+          # AppImage, DEB and RPM of utxo-indexer, from the shared packaging of
+          # paolino/dev-assets: the DEB and the RPM install under
+          # /opt/utxo-indexer, writable by root alone.
+          mkLinuxRelease = extraArgs:
+            inputs.dev-assets.lib.mkLinuxArtifacts ({
+              inherit pkgs system;
+              executableName = "utxo-indexer";
+              version = packageVersion;
+              glibcPackage = components.exes.utxo-indexer;
+              bundlers = inputs.bundlers;
+            } // extraArgs);
+          linuxReleasePackages = lib.optionalAttrs pkgs.stdenv.isLinux {
+            linux-release-artifacts = mkLinuxRelease { };
+            linux-dev-release-artifacts =
+              mkLinuxRelease { artifactVersion = devArtifactVersion; };
+            # no musl tarball is released, so none is looked for
+            linux-artifact-smoke = inputs.dev-assets.lib.mkLinuxArtifactSmoke {
+              inherit pkgs system;
+              artifacts = [ "appimage" "deb" "rpm" ];
             };
+          };
           # The fault-check runner built from a patched copy of the
           # source; used only by the fault checks, never by a package.
           faultRunner = faultSrc:
