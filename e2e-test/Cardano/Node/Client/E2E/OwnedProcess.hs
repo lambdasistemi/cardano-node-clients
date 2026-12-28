@@ -1,4 +1,5 @@
 {-# LANGUAGE CPP #-}
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE NumericUnderscores #-}
 {-# LANGUAGE TupleSections #-}
 
@@ -24,11 +25,13 @@ A failure of the parent-death setup, like a failure to execute the command, is r
 -}
 module Cardano.Node.Client.E2E.OwnedProcess (
     Hooks (..),
+    Ending (..),
     OwnedProcess,
     ParentDeath (..),
     defaultParentDeath,
     noHooks,
     ownedPid,
+    pollOwned,
     spawnOwned,
     spawnOwnedUsing,
     spawnOwnedWith,
@@ -36,7 +39,7 @@ module Cardano.Node.Client.E2E.OwnedProcess (
 ) where
 
 import Control.Concurrent (forkIO, forkOS, rtsSupportsBoundThreads, threadDelay)
-import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar, tryPutMVar)
+import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, takeMVar, tryPutMVar)
 import Control.Exception (BlockedIndefinitelyOnMVar (..), IOException, SomeException, catch, mask_, onException, try, uninterruptibleMask_)
 import Control.Monad (forM_, forever, unless, void, when)
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, writeIORef)
@@ -63,7 +66,8 @@ import System.Posix.Process (
     getProcessID,
     getProcessStatus,
  )
-import System.Posix.Signals (nullSignal, sigKILL, sigTERM, signalProcess, signalProcessGroup)
+import System.Posix.Process qualified as Process (ProcessStatus (..))
+import System.Posix.Signals (Signal, nullSignal, sigKILL, sigTERM, signalProcess, signalProcessGroup)
 import System.Posix.Types (Fd, ProcessID)
 
 #if defined(linux_HOST_OS) && !defined(NODE_CLIENTS_NO_PRCTL)
@@ -106,7 +110,19 @@ data OwnedProcess = OwnedProcess
     , ownedGuardian :: Maybe ProcessID
     , ownedRelease :: MVar ()
     -- ^ filled when the child has been stopped, so the thread that forked it may end
+    , ownedEnding :: MVar (Maybe Ending)
+    -- ^ filled once the child has been stopped; its lock lets one caller at a time take the child's status or signal it
     }
+
+-- | How a child ended.
+data Ending
+    = -- | it exited with this code
+      Exited Int
+    | -- | it was killed by this signal
+      Signalled Signal
+    | -- | it is gone and its status was not seen
+      Unknown
+    deriving stock (Eq, Show)
 
 -- | 'spawnOwnedWith' the platform's 'defaultParentDeath'.
 spawnOwned :: FilePath -> [String] -> Handle -> IO OwnedProcess
@@ -206,6 +222,7 @@ spawnOwnedUsing strategy hooks command args logH = do
     logFd <- handleToFd logH
     started <- newEmptyMVar
     release <- newEmptyMVar
+    ending <- newMVar Nothing
     let fork' = if rtsSupportsBoundThreads then forkOS else forkIO
         launch = do
             ownership <- newOwnership
@@ -309,7 +326,7 @@ spawnOwnedUsing strategy hooks command args logH = do
     _ <- fork' (launch `catch` failed)
     outcome <- takeMVar started
     case outcome of
-        Right (pid, guardian) -> pure OwnedProcess{ownedPid = pid, ownedGuardian = guardian, ownedRelease = release}
+        Right (pid, guardian) -> pure OwnedProcess{ownedPid = pid, ownedGuardian = guardian, ownedRelease = release, ownedEnding = ending}
         Left problem -> ioError (userError ("cannot start " <> command <> ": " <> problem))
 
 -- | The child waits for the launcher's start byte, ending without running the command if the launcher is gone or closes the pipe first.
@@ -350,13 +367,42 @@ guardLoop launcher leader = do
     loop
     exitImmediately ExitSuccess
 
+{- | Look whether the child has ended: 'Nothing' while it runs. The look that finds it ended takes its status and finishes the stop in the same
+uninterruptible step, so that no later call signals a process group whose number may by then be somebody else's; how it ended is kept and answered
+again to later calls. After 'stopOwned' the answer is 'Unknown', unless an earlier look had seen the end. Does not block while the child runs.
+-}
+pollOwned :: OwnedProcess -> IO (Maybe Ending)
+pollOwned owned = uninterruptibleMask_ $
+    modifyMVar (ownedEnding owned) $ \case
+        Just ending -> pure (Just ending, Just ending)
+        Nothing ->
+            try @IOException (getProcessStatus False False (ownedPid owned)) >>= \case
+                Right Nothing -> pure (Nothing, Nothing)
+                status -> do
+                    finishStop owned
+                    let ending = either (const Unknown) (maybe Unknown endingOf) status
+                    pure (Just ending, Just ending)
+  where
+    endingOf = \case
+        Process.Exited ExitSuccess -> Exited 0
+        Process.Exited (ExitFailure code) -> Exited code
+        Process.Terminated signal _ -> Signalled signal
+        Process.Stopped _ -> Unknown
+
 {- | Stop the child and everything in its process group: @SIGTERM@ to the group, up to ten seconds for the leader to be reaped and the group to be
-empty, then @SIGKILL@ and up to ten more; then the guardian, if any, is reaped. Safe to call when the child has already gone. The escalation is
-uninterruptible (it is bounded), so a cancellation arriving during a wait is delivered once the group has been dealt with. The wait polls: a
-blocking @waitpid@ is a safe foreign call and could not be bounded by a timeout.
+empty, then @SIGKILL@ and up to ten more; then the guardian, if any, is reaped. Safe to call when the child has already gone, and does nothing once
+the child has been stopped, by this or by 'pollOwned'. The escalation is uninterruptible (it is bounded), so a cancellation arriving during a wait is
+delivered once the group has been dealt with. The wait polls: a blocking @waitpid@ is a safe foreign call and could not be bounded by a timeout.
 -}
 stopOwned :: OwnedProcess -> IO ()
-stopOwned owned = uninterruptibleMask_ $ do
+stopOwned owned = uninterruptibleMask_ $
+    modifyMVar_ (ownedEnding owned) $ \case
+        Nothing -> finishStop owned >> pure (Just Unknown)
+        ended -> pure ended
+
+-- | The stop itself, for the one caller that holds 'ownedEnding' and found the child not yet stopped.
+finishStop :: OwnedProcess -> IO ()
+finishStop owned = do
     let pid = ownedPid owned
         group signal = void (try @IOException (signalProcessGroup signal pid))
         -- the leader is reaped here, once; afterwards the platform answers "no such child", which is also gone
