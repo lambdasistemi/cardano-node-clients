@@ -1,4 +1,4 @@
-{-# LANGUAGE NumericUnderscores #-}
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 {- |
@@ -9,6 +9,14 @@ License     : Apache-2.0
 module Cardano.Node.Client.E2E.Devnet (
     withCardanoNode,
     withRestartableCardanoNode,
+
+    -- * A start that fails
+    withRestartableNodeUsing,
+    StartSettings (..),
+    defaultStartSettings,
+    StartFailure (..),
+    StartReason (..),
+    StartTiming (..),
 
     -- * Restart with a hook while the node is down
     RestartableNode (..),
@@ -70,6 +78,20 @@ import Cardano.Ledger.Keys (
     signedDSIGN,
  )
 import Cardano.Ledger.TxIn (TxId (..))
+import Cardano.Node.Client.E2E.NodeStart (
+    FirstBlock (..),
+    StartFailure (..),
+    StartReason (..),
+    StartSettings (..),
+    StartTiming (..),
+    awaitFirstBlock,
+    awaitNode,
+    awaitSocket,
+    defaultStartSettings,
+    genesisHorizon,
+    logTail,
+    startFailed,
+ )
 import Cardano.Node.Client.E2E.OwnedProcess (OwnedProcess, spawnOwned, stopOwned)
 import Cardano.Node.Client.Ledger (ConwayTx)
 import Cardano.Node.Client.N2C.Probe (
@@ -77,7 +99,6 @@ import Cardano.Node.Client.N2C.Probe (
     waitForNodeReady,
  )
 import Cardano.Node.Client.N2C.Trace (nullN2CTracer)
-import Control.Concurrent (threadDelay)
 import Control.Exception (
     bracket,
     onException,
@@ -85,12 +106,13 @@ import Control.Exception (
     try,
     uninterruptibleMask_,
  )
-import Control.Monad (unless)
+import Control.Monad (void)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BS8
 import Data.Foldable (traverse_)
 import Data.IORef (
+    IORef,
     newIORef,
     readIORef,
     writeIORef,
@@ -100,9 +122,11 @@ import Data.Time.Clock (
     NominalDiffTime,
     UTCTime,
     addUTCTime,
+    diffUTCTime,
     getCurrentTime,
  )
 import Data.Time.Clock.POSIX (
+    posixSecondsToUTCTime,
     utcTimeToPOSIXSeconds,
  )
 import Data.Time.Format (
@@ -116,7 +140,6 @@ import Ouroboros.Network.Magic (NetworkMagic (..))
 import System.Directory (
     copyFile,
     createDirectory,
-    doesFileExist,
     getTemporaryDirectory,
     removePathForcibly,
  )
@@ -126,8 +149,10 @@ import System.IO (
     Handle,
     IOMode (..),
     hClose,
+    hPutStrLn,
     hSetBuffering,
     openFile,
+    stderr,
  )
 import System.IO.Error (isAlreadyExistsError)
 import System.Posix.Files (ownerReadMode, setFileMode)
@@ -197,11 +222,14 @@ data RestartableNode = RestartableNode
     --     hook may change the database in 'nodeDbDir' (for
     --     instance restore a snapshot taken in an earlier hooked
     --     restart); the respawned node opens it as the hook left
-    --     it. Readiness (a non-origin tip) is awaited without a
-    --     time limit: an empty database never reaches it once the
-    --     devnet is more than a few seconds old, and a restored
-    --     one older than the forecast horizon (3 s on this devnet)
-    --     is ready at its tip but may be unable to forge.
+    --     it. The socket and then a non-origin tip are each awaited
+    --     within a limit of 'defaultStartSettings', and a node that
+    --     ends is noticed at once: a 'StartFailure' is raised. An
+    --     empty database never reaches a tip once the devnet is more
+    --     than a few seconds old, and a restored one older than the
+    --     forecast horizon (3 s on this devnet) is ready at its tip
+    --     but may be unable to forge. A restart is never started
+    --     again, whatever it finds.
     --
     --     If @hook@ throws, the exception propagates, no node is
     --     spawned for that restart, and a later restart starts
@@ -218,23 +246,36 @@ exit path, including an exception thrown by a restart hook,
 the current node (if any) is terminated and waited for,
 then the run directory is removed. On a callback exception
 the tail of the node log is printed first.
+
+A start that fails raises a 'StartFailure': the node ended,
+a limit of 'defaultStartSettings' was reached, or the node was
+ready too late for its chain twice. A node ready too late for
+its chain at the first start is stopped and, once, started
+again from an empty database with a later chain start; one
+line on standard error says so.
 -}
 withRestartableNode ::
     FilePath ->
     (RestartableNode -> IO a) ->
     IO a
-withRestartableNode srcGenesis action = do
-    now <- getCurrentTime
-    let startTime = addUTCTime startOffset now
-        startMs =
-            floor (utcTimeToPOSIXSeconds startTime)
-                * 1000
+withRestartableNode =
+    withRestartableNodeUsing defaultStartSettings
+
+{- | 'withRestartableNode' with limits of your own. It is there
+for the harness's own tests.
+-}
+withRestartableNodeUsing ::
+    StartSettings ->
+    FilePath ->
+    (RestartableNode -> IO a) ->
+    IO a
+withRestartableNodeUsing settings srcGenesis action =
     -- The outer bracket owns the run directory, the inner one
     -- the node: the node is terminated before the directory is
     -- removed, and a failure while preparing the directory or
     -- spawning the node still removes it.
     bracket allocateRunDir removePathForcibly $ \tmpDir -> do
-        prepareRunDir srcGenesis startTime tmpDir
+        prepareRunDir srcGenesis tmpDir
         let logPath = tmpDir </> "node.log"
             sock = tmpDir </> "node.sock"
             spawnNode = do
@@ -242,22 +283,6 @@ withRestartableNode srcGenesis action = do
                 hSetBuffering logH LineBuffering
                 ph <- launchNode tmpDir logH `onException` hClose logH
                 pure (ph, logH)
-            -- The reference holds the node while one runs. A
-            -- spawned node is recorded before anything can
-            -- interrupt, and forgotten only once it has exited,
-            -- so the release always reaches it.
-            startNode npRef = do
-                uninterruptibleMask_ $
-                    spawnNode >>= writeIORef npRef . Just
-                waitForSocket sock 300
-                -- Block until cardano-node's LSQ server replies
-                -- with a non-Origin tip — i.e. ChainDB has
-                -- finished loading.
-                waitForNodeReady
-                    nullN2CTracer
-                    defaultProbeConfig
-                    devnetNetworkMagic
-                    sock
             stopNode npRef =
                 readIORef npRef
                     >>= traverse_
@@ -266,22 +291,129 @@ withRestartableNode srcGenesis action = do
                             hClose logH
                             writeIORef npRef Nothing
                         )
+            -- The reference holds the node while one runs. A
+            -- spawned node is recorded before anything can
+            -- interrupt, and forgotten only once it has exited,
+            -- so the release always reaches it. Then its socket
+            -- and whatever shows it is ready are awaited, each
+            -- within its limit.
+            startNode ::
+                IORef (Maybe (OwnedProcess, Handle)) ->
+                UTCTime ->
+                Maybe StartTiming ->
+                IO ready ->
+                IO (UTCTime, StartTiming, ready)
+            startNode npRef chainStart earlier ready = do
+                launched <- getCurrentTime
+                (ph, _) <- uninterruptibleMask_ $ do
+                    node <- spawnNode
+                    writeIORef npRef (Just node)
+                    pure node
+                let await ::
+                        (NominalDiffTime -> StartReason) ->
+                        NominalDiffTime ->
+                        IO step ->
+                        IO step
+                    await =
+                        awaitNode ph logPath launched chainStart earlier
+                await NoSocket (socketLimit settings) (awaitSocket sock)
+                socketAt <- getCurrentTime
+                result <-
+                    await NoFirstBlock (firstBlockLimit settings) ready
+                let timing =
+                        StartTiming
+                            { chainStartedAt = chainStart
+                            , chainStartedAfter =
+                                diffUTCTime chainStart launched
+                            , socketAfter = diffUTCTime socketAt launched
+                            }
+                pure (launched, timing, result)
+            -- The first start of the run, answering the chain
+            -- start of the one that worked.
+            startFirst npRef = do
+                chainStart <- beginChain srcGenesis startOffset tmpDir
+                horizon <-
+                    genesisHorizon (tmpDir </> "shelley-genesis.json")
+                let start from earlier =
+                        startNode npRef from earlier $
+                            awaitFirstBlock
+                                devnetNetworkMagic
+                                from
+                                horizon
+                                sock
+                start chainStart Nothing >>= \case
+                    (_, _, BlockMade) -> pure chainStart
+                    (_, first, ChainTooOld) -> do
+                        stopNode npRef
+                        removePathForcibly sock
+                        removePathForcibly (runDbDir tmpDir)
+                        createDirectory (runDbDir tmpDir)
+                        -- what the first start needed, and half as
+                        -- much again for a machine that is loaded
+                        -- unevenly, over the usual offset
+                        let ahead = socketAfter first * 1.5 + startOffset
+                        sayStartingAgain first ahead
+                        later <- beginChain srcGenesis ahead tmpDir
+                        start later (Just first) >>= \case
+                            (_, _, BlockMade) -> pure later
+                            (launched, second, ChainTooOld) ->
+                                startFailed
+                                    logPath
+                                    launched
+                                    Nothing
+                                    (ChainPassed first second)
         bracket (newIORef Nothing) stopNode $ \npRef -> do
-            startNode npRef
+            chainStart <- startFirst npRef
             let node =
                     RestartableNode
                         { nodeSocket = sock
-                        , nodeStartMs = startMs
+                        , nodeStartMs =
+                            floor (utcTimeToPOSIXSeconds chainStart)
+                                * 1000
                         , nodeRunDir = tmpDir
                         , nodeDbDir = runDbDir tmpDir
                         , restartNodeWith = \hook -> do
                             stopNode npRef
                             removePathForcibly sock
                             hook
-                            startNode npRef
+                            -- the database is the caller's: wait for
+                            -- a tip, judging nothing about the chain
+                            void . startNode npRef chainStart Nothing $
+                                waitForNodeReady
+                                    nullN2CTracer
+                                    defaultProbeConfig
+                                    devnetNetworkMagic
+                                    sock
                         }
             action node
                 `onException` dumpNodeLog logPath
+
+-- | One line for every second start.
+sayStartingAgain :: StartTiming -> NominalDiffTime -> IO ()
+sayStartingAgain first ahead =
+    hPutStrLn stderr $
+        "cardano-node was ready too late for its chain (socket "
+            <> show (socketAfter first)
+            <> " after launch); starting once more with a chain start "
+            <> show ahead
+            <> " ahead"
+
+{- | Write both genesis files of the run for a chain that begins
+@ahead@ of now, on a whole second, and answer when that is.
+-}
+beginChain ::
+    FilePath -> NominalDiffTime -> FilePath -> IO UTCTime
+beginChain srcGenesis ahead tmpDir = do
+    now <- getCurrentTime
+    let wholeSecond =
+            posixSecondsToUTCTime
+                . fromInteger
+                . floor
+                . utcTimeToPOSIXSeconds
+        chainStart = wholeSecond (addUTCTime ahead now)
+    patchShelleyGenesis chainStart srcGenesis tmpDir
+    patchByronGenesis chainStart srcGenesis tmpDir
+    pure chainStart
 
 -- | The database directory of a run directory.
 runDbDir :: FilePath -> FilePath
@@ -315,11 +447,11 @@ allocateRunDir = do
     attempt
 
 {- | Fill a freshly allocated run directory with
-patched genesis files and delegate keys.
+the genesis files that need no patching and delegate keys.
 -}
 prepareRunDir ::
-    FilePath -> UTCTime -> FilePath -> IO ()
-prepareRunDir srcGenesis startTime tmpDir = do
+    FilePath -> FilePath -> IO ()
+prepareRunDir srcGenesis tmpDir = do
     createDirectory (runDbDir tmpDir)
     createDirectory (tmpDir </> "delegate-keys")
     -- Copy genesis files
@@ -332,9 +464,6 @@ prepareRunDir srcGenesis startTime tmpDir = do
     cp "dijkstra-genesis.json"
     cp "node-config.json"
     cp "topology.json"
-    -- Patch genesis start times
-    patchShelleyGenesis startTime srcGenesis tmpDir
-    patchByronGenesis startTime srcGenesis tmpDir
     -- Copy delegate keys and restrict permissions
     -- (cardano-node refuses keys with "other" bits)
     let srcKeys = srcGenesis </> "delegate-keys"
@@ -444,19 +573,7 @@ launchNode tmpDir logH = do
 
 -- | Print the last 50 lines of the node log.
 dumpNodeLog :: FilePath -> IO ()
-dumpNodeLog logPath = do
-    logContent <- BS.readFile logPath
-    let allLines = BS8.lines logContent
-        tailLines =
-            drop
-                (max 0 (length allLines - 50))
-                allLines
-    BS8.putStrLn
-        ( BS8.unlines
-            ( "=== Node log (last 50) ==="
-                : tailLines
-            )
-        )
+dumpNodeLog logPath = logTail logPath >>= putStr . unlines
 
 {- | How far in the future to set the genesis
 @systemStart@. Gives the node time to
@@ -464,20 +581,6 @@ initialise before the first slot arrives.
 -}
 startOffset :: NominalDiffTime
 startOffset = 5
-
-{- | Poll for the socket file every 100ms,
-up to @n@ attempts (30s at 300 attempts).
--}
-waitForSocket :: FilePath -> Int -> IO ()
-waitForSocket _ 0 =
-    error
-        "Timed out waiting for \
-        \cardano-node socket"
-waitForSocket path n = do
-    exists <- doesFileExist path
-    unless exists $ do
-        threadDelay 100_000
-        waitForSocket path (n - 1)
 
 {- | Genesis UTxO signing key. Matches the address
 in @shelley-genesis.json@ @initialFunds@.

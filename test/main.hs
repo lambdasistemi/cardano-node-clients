@@ -8,6 +8,7 @@ import Cardano.Node.Client.E2E.AssetQuerySpec qualified as AssetQuerySpec
 import Cardano.Node.Client.E2E.AssetRestartSpec qualified as AssetRestartSpec
 import Cardano.Node.Client.E2E.ChainSyncSpec qualified as ChainSyncSpec
 import Cardano.Node.Client.E2E.DevnetIsolationSpec qualified as DevnetIsolationSpec
+import Cardano.Node.Client.E2E.DevnetStartSpec qualified as DevnetStartSpec
 import Cardano.Node.Client.E2E.GovernanceEnactmentSpec qualified as GovernanceEnactmentSpec
 import Cardano.Node.Client.E2E.HorizonSpec qualified as HorizonSpec
 import Cardano.Node.Client.E2E.Issue97ReproSpec qualified as Issue97ReproSpec
@@ -39,5 +40,6 @@ specs = do
     PV11GovernanceSpec.spec
     GovernanceEnactmentSpec.spec
     DevnetIsolationSpec.spec
+    DevnetStartSpec.spec
     RestartHookSpec.spec
     NodeDiesWithLauncherSpec.spec
