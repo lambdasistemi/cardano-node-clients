@@ -173,6 +173,9 @@
             devnet-genesis = pkgs.runCommand "devnet-genesis" {} ''
               cp -r ${./e2e-test/genesis} $out
             '';
+            devnet-genesis-protocol-11 = pkgs.runCommand "devnet-genesis-protocol-11" {} ''
+              cp -r ${./e2e-test/genesis-protocol-11} $out
+            '';
             utxo-indexer = components.exes.utxo-indexer;
           } // linuxReleasePackages;
           checks = checkSuite.checks;

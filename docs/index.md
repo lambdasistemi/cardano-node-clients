@@ -90,7 +90,8 @@ main = do
   the UTxO indexer relay-restart reconnect scenario, and the issue
   [#97](https://github.com/lambdasistemi/cardano-node-clients/issues/97)
   reproduction, the isolation of concurrent devnet runs, and the
-  hooked restart of the restartable devnet node.
+  hooked restart of the restartable devnet node, and a devnet that
+  starts at protocol version 11.
 - Each devnet run (`withCardanoNode`, `withRestartableCardanoNode`
   and the `withDevnet` family) gets its own fresh `cardano-e2e-<hex>`
   directory under the system temporary directory (`TMPDIR` when
@@ -122,6 +123,14 @@ main = do
   leaves no node process running and removes the run directory.
   `withRestartableCardanoNode`'s `restart` is `restartNodeWith` with
   a hook that does nothing.
+- `withDevnetConfig` with target `PV11` hands over a chain at protocol
+  version 11. From `genesisDirProtocol11`
+  (`e2e-test/genesis-protocol-11`) the chain starts there, with the
+  production PlutusV3 cost model and limits, and is ready in about 8
+  seconds; from a genesis that starts earlier, `enactPV11Transition`
+  moves it by governance first. The version 11 genesis needs
+  `cardano-node` 11.3.0: nodes 11.0.1 and 10.7.0 start from it but
+  keep a 251-entry PlutusV3 cost model, which is reported as an error.
 
 ## Build
 

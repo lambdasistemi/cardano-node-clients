@@ -15,6 +15,7 @@ import Cardano.Node.Client.E2E.Issue97ReproSpec qualified as Issue97ReproSpec
 import Cardano.Node.Client.E2E.N2CFullSpec qualified as N2CFullSpec
 import Cardano.Node.Client.E2E.NodeDiesWithLauncherSpec qualified as NodeDiesWithLauncherSpec
 import Cardano.Node.Client.E2E.PV11GovernanceSpec qualified as PV11GovernanceSpec
+import Cardano.Node.Client.E2E.Protocol11GenesisSpec qualified as Protocol11GenesisSpec
 import Cardano.Node.Client.E2E.ProviderSpec qualified as ProviderSpec
 import Cardano.Node.Client.E2E.RestartHookSpec qualified as RestartHookSpec
 import Cardano.Node.Client.E2E.UTxOIndexerReconnectSpec qualified as UTxOIndexerReconnectSpec
@@ -38,6 +39,7 @@ specs = do
     HorizonSpec.spec
     Issue97ReproSpec.spec
     PV11GovernanceSpec.spec
+    Protocol11GenesisSpec.spec
     GovernanceEnactmentSpec.spec
     DevnetIsolationSpec.spec
     DevnetStartSpec.spec

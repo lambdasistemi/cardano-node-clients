@@ -13,10 +13,16 @@ module Cardano.Node.Client.E2E.PlominScript (
     plominScript,
     plominScriptHash,
     plominScriptAddr,
+    protocol11Script,
 
     -- * Transactions
     mkPlominLockTx,
     mkPlominSpendTx,
+
+    -- * Transactions for any script
+    scriptAddr,
+    mkScriptLockTx,
+    mkScriptSpendTx,
 ) where
 
 import Data.Map.Strict qualified as Map
@@ -27,7 +33,7 @@ import PlutusCore.Data qualified as PLC
 import PlutusCore.DeBruijn (DeBruijn (..), Index (..))
 import PlutusCore.Default (DefaultFun (..), DefaultUni (..), Some (..), ValueOf (..))
 import PlutusCore.Version (plcVersion100)
-import PlutusLedgerApi.V3 (SerialisedScript, serialiseUPLC)
+import PlutusLedgerApi.V3 (serialiseUPLC)
 import UntypedPlutusCore.Core.Type (Program (..), Term (..))
 
 import Cardano.Ledger.Address (Addr (..))
@@ -69,18 +75,38 @@ Returns () (unit).
 -}
 plominScript :: Script ConwayEra
 plominScript =
-    let val1 = Constant () (Some (ValueOf DefaultUniByteString "hello"))
-        val2 = Constant () (Some (ValueOf DefaultUniByteString "world"))
-        xorApp = Apply () (Apply () (Builtin () XorByteString) val1) val2
-        unitConst = Constant () (Some (ValueOf DefaultUniUnit ()))
-        body = Apply () (LamAbs () (DeBruijn (Index 0)) unitConst) xorApp
-        term = LamAbs () (DeBruijn (Index 0)) body
-        prog = Program () plcVersion100 term
+    let bytes b = Constant () (Some (ValueOf DefaultUniByteString b))
+     in returningUnitAfter $
+            foldl
+                (Apply ())
+                (Builtin () XorByteString)
+                [bytes "hello", bytes "world"]
 
-        sBytes :: SerialisedScript
-        sBytes = serialiseUPLC prog
-        p = Plutus (PlutusBinary sBytes)
-     in PlutusScript (ConwayPlutusV3 p)
+{- | A PlutusV3 script that evaluates @expModInteger 2 10 1000@, a
+builtin enabled at protocol version 11, and returns (). Before that
+version a transaction that runs it is rejected.
+-}
+protocol11Script :: Script ConwayEra
+protocol11Script =
+    let int n = Constant () (Some (ValueOf DefaultUniInteger n))
+        expMod =
+            foldl
+                (Apply ())
+                (Builtin () ExpModInteger)
+                [int 2, int 10, int 1000]
+     in returningUnitAfter expMod
+
+{- | The PlutusV3 script that takes its one argument, evaluates the
+term and returns (). The term must be closed.
+-}
+returningUnitAfter ::
+    Term DeBruijn DefaultUni DefaultFun () -> Script ConwayEra
+returningUnitAfter term =
+    let unit = Constant () (Some (ValueOf DefaultUniUnit ()))
+        ignoring = LamAbs () (DeBruijn (Index 0))
+        body = ignoring (Apply () (ignoring unit) term)
+        bytes = serialiseUPLC (Program () plcVersion100 body)
+     in PlutusScript (ConwayPlutusV3 (Plutus (PlutusBinary bytes)))
 
 -- | Script hash of 'plominScript'.
 plominScriptHash :: ScriptHash
@@ -88,11 +114,25 @@ plominScriptHash = hashScript plominScript
 
 -- | Enterprise script address for 'plominScript'.
 plominScriptAddr :: Addr
-plominScriptAddr = Addr Testnet (ScriptHashObj plominScriptHash) StakeRefNull
+plominScriptAddr = scriptAddr plominScript
+
+-- | The enterprise testnet address of a script.
+scriptAddr :: Script ConwayEra -> Addr
+scriptAddr script =
+    Addr Testnet (ScriptHashObj (hashScript script)) StakeRefNull
 
 -- | Construct a transaction that locks funds into 'plominScriptAddr'.
 mkPlominLockTx :: TxIn -> Coin -> Addr -> ConwayTx
-mkPlominLockTx initTxIn initCoin changeAddr =
+mkPlominLockTx = mkScriptLockTx plominScript
+
+-- | Construct a transaction that spends funds from 'plominScriptAddr', evaluating 'plominScript'.
+mkPlominSpendTx :: TxIn -> TxIn -> PParams ConwayEra -> Coin -> Addr -> ConwayTx
+mkPlominSpendTx = mkScriptSpendTx plominScript
+
+-- | Construct a transaction that locks funds at the address of a script.
+mkScriptLockTx ::
+    Script ConwayEra -> TxIn -> Coin -> Addr -> ConwayTx
+mkScriptLockTx script initTxIn initCoin changeAddr =
     let fee = Coin 10_000_000
         lockCoin = Coin 1_000_000_000
         changeCoin = Coin (unCoin initCoin - unCoin fee - unCoin lockCoin)
@@ -102,15 +142,18 @@ mkPlominLockTx initTxIn initCoin changeAddr =
                 & inputsTxBodyL .~ Set.singleton initTxIn
                 & outputsTxBodyL
                     .~ StrictSeq.fromList
-                        [ mkBasicTxOut plominScriptAddr (inject lockCoin)
+                        [ mkBasicTxOut (scriptAddr script) (inject lockCoin)
                         , mkBasicTxOut changeAddr (inject changeCoin)
                         ]
                 & feeTxBodyL .~ fee
      in addKeyWitness genesisSignKey (mkBasicTx txBody)
 
--- | Construct a transaction that spends funds from 'plominScriptAddr', evaluating 'plominScript'.
-mkPlominSpendTx :: TxIn -> TxIn -> PParams ConwayEra -> Coin -> Addr -> ConwayTx
-mkPlominSpendTx scriptTxIn collateralTxIn pp scriptCoin changeAddr =
+{- | Construct a transaction that spends the output at the address of a
+PlutusV3 script, running the script.
+-}
+mkScriptSpendTx ::
+    Script ConwayEra -> TxIn -> TxIn -> PParams ConwayEra -> Coin -> Addr -> ConwayTx
+mkScriptSpendTx script scriptTxIn collateralTxIn pp scriptCoin changeAddr =
     let fee = Coin 10_000_000
         changeCoin = Coin (unCoin scriptCoin - unCoin fee)
         redeemers = Redeemers $ Map.singleton (ConwaySpending (AsIx 0)) (Data (PLC.I 0), ExUnits 1_000_000 500_000_000)
@@ -128,6 +171,6 @@ mkPlominSpendTx scriptTxIn collateralTxIn pp scriptCoin changeAddr =
 
         wits =
             mkBasicTxWits
-                & scriptTxWitsL .~ Map.singleton plominScriptHash plominScript
+                & scriptTxWitsL .~ Map.singleton (hashScript script) script
                 & rdmrsTxWitsL .~ redeemers
      in mkBasicTx txBody & witsTxL .~ wits
