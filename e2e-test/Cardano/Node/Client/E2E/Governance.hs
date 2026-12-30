@@ -9,6 +9,8 @@ Description : On-chain governance bootstrapping for devnet PV11 transition
 License     : Apache-2.0
 -}
 module Cardano.Node.Client.E2E.Governance (
+    PV11Route (..),
+    ensurePV11,
     enactPV11Transition,
     assertPV11Enacted,
 ) where
@@ -350,6 +352,35 @@ enactPV11Transition lsqCh ltxsCh = do
             putStrLn "enactPV11Transition: entering waitForPV11..."
             hFlush stdout
             waitForPV11 provider 90
+
+-- | How a chain came to be at protocol version 11.
+data PV11Route
+    = -- | It was there at the first query: its genesis says so.
+      StartedAtPV11
+    | -- | It started earlier and 'enactPV11Transition' moved it.
+      EnactedPV11
+    deriving stock (Eq, Show)
+
+{- | Bring a devnet to protocol version 11 and answer how it got
+there.
+
+A chain whose genesis starts at version 11 is left alone: no
+transaction is submitted. Any other chain goes through
+'enactPV11Transition'. Either way 'assertPV11Enacted' has passed
+when this returns, so a genesis that names version 11 without the
+350-entry PlutusV3 cost model is an error.
+-}
+ensurePV11 :: LSQChannel -> LTxSChannel -> IO PV11Route
+ensurePV11 lsqCh ltxsCh = do
+    let provider = mkN2CProvider lsqCh
+    ProtVer major _ <-
+        (^. ppProtocolVersionL) <$> queryProtocolParams provider
+    route <-
+        if major >= natVersion @11
+            then pure StartedAtPV11
+            else EnactedPV11 <$ enactPV11Transition lsqCh ltxsCh
+    assertPV11Enacted provider
+    pure route
 
 data PV11Fixture = PV11Fixture
     { pv11CostModel :: [Int64]

@@ -176,6 +176,14 @@ main = do
   is spawned for that restart; a later restart starts it again, and
   the bracket still leaves no node running and removes the run
   directory.
+  `withDevnetConfig` with target `PV11` hands over a chain at protocol
+  version 11. From `genesisDirProtocol11`
+  (`e2e-test/genesis-protocol-11`) the chain starts there, with the
+  production PlutusV3 cost model and limits, and is ready in about 8
+  seconds; from a genesis that starts earlier, `enactPV11Transition`
+  moves it by governance first. The version 11 genesis needs
+  `cardano-node` 11.3.0: nodes 11.0.1 and 10.7.0 start from it but
+  keep a 251-entry PlutusV3 cost model, which is reported as an error.
 
 ## Documentation
 
@@ -203,7 +211,8 @@ validity helpers. E2E tests run a real devnet node for ChainSync,
 horizon-aware validity, provider queries, the full N2C session, the
 UTxO indexer relay-restart reconnect scenario, the issue #97
 reproduction, the isolation of concurrent devnet runs, and the
-hooked restart of the restartable devnet node.
+hooked restart of the restartable devnet node, and a devnet that
+starts at protocol version 11.
 
 ## License
 

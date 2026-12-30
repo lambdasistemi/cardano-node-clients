@@ -11,6 +11,7 @@ module Cardano.Node.Client.E2E.Setup (
     -- * Constants
     devnetMagic,
     genesisDir,
+    genesisDirProtocol11,
 
     -- * Devnet configuration
     TargetPV (..),
@@ -64,7 +65,9 @@ module Cardano.Node.Client.E2E.Setup (
     rawSerialiseSigDSIGN,
 
     -- * Devnet bracket
+    PV11Route (..),
     assertPV11Enacted,
+    ensurePV11,
     withDevnet,
     withDevnetConfig,
     withDevnetFromGenesis,
@@ -107,15 +110,15 @@ import Cardano.Node.Client.E2E.Devnet (
     withCardanoNode,
  )
 import Cardano.Node.Client.E2E.Governance (
+    PV11Route (..),
     assertPV11Enacted,
-    enactPV11Transition,
+    ensurePV11,
  )
 import Cardano.Node.Client.N2C.Connection (
     newLSQChannel,
     newLTxSChannel,
     runNodeClient,
  )
-import Cardano.Node.Client.N2C.Provider (mkN2CProvider)
 import Cardano.Node.Client.N2C.Types (
     LSQChannel,
     LTxSChannel,
@@ -135,6 +138,19 @@ genesisDir = do
         fromMaybe
             "e2e-test/genesis"
             mPath
+
+{- | Path to the checked-in genesis directory of a chain that
+starts at protocol version 11, with the production PlutusV3 cost
+model and execution limits. Override with the
+@E2E_GENESIS_DIR_PROTOCOL_11@ env var.
+
+Give it to 'withDevnetFromGenesis', or as 'devnetGenesisDir' of a
+'PV11' configuration: no governance transition is needed.
+-}
+genesisDirProtocol11 :: IO FilePath
+genesisDirProtocol11 =
+    fromMaybe "e2e-test/genesis-protocol-11"
+        <$> lookupEnv "E2E_GENESIS_DIR_PROTOCOL_11"
 
 -- | Target protocol version for devnet execution.
 data TargetPV = PV10 | PV11
@@ -169,9 +185,7 @@ withDevnetConfig cfg action = case devnetTargetPV cfg of
     PV11 -> do
         gDir <- maybe genesisDir pure (devnetGenesisDir cfg)
         withDevnetFromGenesis gDir $ \lsq ltxs -> do
-            enactPV11Transition lsq ltxs
-            let provider = mkN2CProvider lsq
-            assertPV11Enacted provider
+            _ <- ensurePV11 lsq ltxs
             action lsq ltxs
 
 {- | Start a cardano-node devnet, connect via N2C,

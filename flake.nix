@@ -34,7 +34,7 @@
     # the commit is in flake.lock; Dependabot moves it, with the workflows' pins
     dev-assets.url = "github:paolino/dev-assets";
     cardano-node = {
-      url = "github:IntersectMBO/cardano-node/11.0.1";
+      url = "github:IntersectMBO/cardano-node/11.3.0";
     };
     bundlers = {
       url = "github:NixOS/bundlers";
@@ -172,6 +172,9 @@
             cardano-adversary = components.exes.cardano-adversary;
             devnet-genesis = pkgs.runCommand "devnet-genesis" {} ''
               cp -r ${./e2e-test/genesis} $out
+            '';
+            devnet-genesis-protocol-11 = pkgs.runCommand "devnet-genesis-protocol-11" {} ''
+              cp -r ${./e2e-test/genesis-protocol-11} $out
             '';
             utxo-indexer = components.exes.utxo-indexer;
           } // linuxReleasePackages;
