@@ -34,7 +34,7 @@
     # the commit is in flake.lock; Dependabot moves it, with the workflows' pins
     dev-assets.url = "github:paolino/dev-assets";
     cardano-node = {
-      url = "github:IntersectMBO/cardano-node/11.0.1";
+      url = "github:IntersectMBO/cardano-node/11.3.0";
     };
     bundlers = {
       url = "github:NixOS/bundlers";

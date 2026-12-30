@@ -66,6 +66,7 @@ source-repository-package
   --sha256: 1f4wk3kgb68bg97gfb9wycv5zkv0dsghlkf9pj64z0bpcr0wkxrc
 
 -- Pin Cardano and Ouroboros packages for the cardano-node 11.0.1 line.
+-- The devnet runs node 11.3.0; these packages decode what it answers.
 -- This includes the Dijkstra / PV12 support that supersedes stale PR #19.
 constraints:
     cardano-binary == 1.8.0.0
