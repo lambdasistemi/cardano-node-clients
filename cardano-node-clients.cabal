@@ -138,6 +138,17 @@ library
     , typed-protocols
     , unix
 
+-- the launcher of a command that dies with its starter; private, so that the
+-- places this package's tests reach into the start are not published
+library owned-process-internal
+  import:           warnings
+  hs-source-dirs:   owned-process
+  default-language: GHC2021
+  exposed-modules:  Cardano.Node.Client.E2E.OwnedProcess.Internal
+  build-depends:
+    , base
+    , unix
+
 library devnet
   import:           warnings
   visibility:       public
@@ -166,6 +177,7 @@ library devnet
     , cardano-ledger-conway
     , cardano-ledger-core
     , cardano-node-clients
+    , cardano-node-clients:owned-process-internal
     , cardano-slotting
     , cardano-strict-containers
     , chain-follower
@@ -483,6 +495,7 @@ test-suite e2e-tests
     , cardano-ledger-shelley
     , cardano-node-clients
     , cardano-node-clients:devnet
+    , cardano-node-clients:owned-process-internal
     , cardano-slotting
     , cardano-strict-containers
     , chain-follower
