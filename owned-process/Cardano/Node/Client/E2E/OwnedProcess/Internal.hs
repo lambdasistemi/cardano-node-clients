@@ -151,6 +151,8 @@ data Hooks = Hooks
     -- ^ run in the guardian once forked, before it reports itself ready
     , beforeFork :: IO ()
     -- ^ run by the launching thread just before it forks the child
+    , afterFork :: ProcessID -> IO ()
+    -- ^ run by the launching thread once the child is forked and owned, with its number
     , closeByLoop :: Bool
     -- ^ close the descriptors above 2 one by one, as where no single call closes them all
     }
@@ -174,6 +176,7 @@ noHooks =
         , beforeGuardian = pure ()
         , inGuardian = pure ()
         , beforeFork = pure ()
+        , afterFork = \_ -> pure ()
         , closeByLoop = False
         }
 
@@ -293,6 +296,7 @@ spawnOwnedUsing strategy hooks command args logH = do
                     exitImmediately (ExitFailure 127)
                 ownChild ownership forked
                 pure forked
+            afterFork hooks pid
             closeOwned logOwned
             closeOwned reportW
             closeOwned goR

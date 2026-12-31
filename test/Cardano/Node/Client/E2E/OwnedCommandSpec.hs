@@ -1,3 +1,4 @@
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE NumericUnderscores #-}
 
 {- |
@@ -16,7 +17,8 @@ and why.
 A child is looked at only while it is held before its command, never for
 a length of time: with a guardian, the launching thread waits on a variable
 of the example before it forks the guardian, so the start byte cannot be
-sent; with the kernel's parent-death signal, the child stops itself.
+sent; with the kernel's parent-death signal, the child stops itself. An
+example that holds a child ends the start that forked it on every way out.
 -}
 module Cardano.Node.Client.E2E.OwnedCommandSpec (
     spec,
@@ -39,27 +41,32 @@ import Cardano.Node.Client.E2E.OwnedProcess.Internal (
     stopOwned,
  )
 import Control.Concurrent (threadDelay)
-import Control.Concurrent.Async (async, wait)
-import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryPutMVar)
-import Control.Exception (IOException, bracket, evaluate, finally, onException, try)
-import Control.Monad (filterM, forM, forM_, forever, unless, void, when)
+import Control.Concurrent.Async (Async, async, poll, wait)
+import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryPutMVar, tryReadMVar)
+import Control.Exception (IOException, bracket, evaluate, finally, throwIO, try, tryJust)
+import Control.Monad (filterM, forM, forM_, forever, guard, unless, void, when, zipWithM_)
 import Data.Bits (testBit)
 import Data.Char (isDigit)
+import Data.Either (isLeft, isRight)
+import Data.IORef (newIORef, readIORef, writeIORef)
 import Data.List (intercalate, isInfixOf, sort)
-import Data.Maybe (fromMaybe, isJust, isNothing)
+import Data.Maybe (isJust, isNothing)
 import Numeric (readHex)
-import System.Directory (createDirectory, doesDirectoryExist, doesFileExist, getSymbolicLinkTarget, listDirectory)
-import System.Environment (getEnvironment, getExecutablePath, lookupEnv, setEnv)
+import System.Directory (createDirectory, doesDirectoryExist, doesFileExist, findExecutable, getSymbolicLinkTarget, listDirectory)
+import System.Environment (getEnvironment, getExecutablePath, lookupEnv, setEnv, unsetEnv)
+import System.Exit (ExitCode (ExitSuccess))
 import System.FilePath (takeFileName, (</>))
 import System.IO (IOMode (WriteMode), openFile)
+import System.IO.Error (isDoesNotExistError)
 import System.IO.Temp (withSystemTempDirectory)
+import System.Info (os)
 import System.Posix.Files (setFileMode)
-import System.Posix.IO (FdOption (CloseOnExec), closeFd, dupTo, setFdOption, stdError, stdOutput)
+import System.Posix.IO (FdOption (CloseOnExec), closeFd, dupTo, queryFdOption, setFdOption, stdError, stdOutput)
 import System.Posix.Process (getProcessID)
 import System.Posix.Resource (Resource (ResourceOpenFiles), ResourceLimit (..), ResourceLimits (..), getResourceLimit, setResourceLimit)
-import System.Posix.Signals (Handler (Catch), installHandler, sigCONT, sigKILL, sigUSR1, signalProcess)
-import System.Posix.Types (FileMode, ProcessID)
-import System.Process (CreateProcess (..), ProcessHandle, createProcess, getPid, proc, terminateProcess, waitForProcess)
+import System.Posix.Signals (Handler (Catch), installHandler, sigCONT, sigKILL, sigSTOP, sigUSR1, signalProcess)
+import System.Posix.Types (Fd, FileMode, ProcessID)
+import System.Process (CreateProcess (..), ProcessHandle, createProcess, getPid, proc, waitForProcess)
 import System.Timeout (timeout)
 import Test.Hspec (Spec, describe, expectationFailure, it, pendingWith, shouldBe)
 
@@ -77,8 +84,13 @@ data Role
       StoppedStart FilePath
     deriving stock (Read, Show)
 
+-- | The kernel's parent-death signal, named: the default is not it everywhere.
+kernelSignal :: ParentDeath
+kernelSignal = ParentDeathSignal (fromIntegral sigKILL)
+
+-- | The mechanisms this platform has.
 mechanisms :: [(String, ParentDeath)]
-mechanisms = [("kernel signal", defaultParentDeath), ("guardian", ParentWatcher)]
+mechanisms = [("kernel signal", kernelSignal) | os == "linux"] <> [("guardian", ParentWatcher)]
 
 -- | Be the launcher the value asks for.
 report :: String -> IO ()
@@ -98,7 +110,7 @@ report value = case read value of
             run strategy "sh" ["-c", "echo to-output; echo to-error >&2"] logH
     StoppedStart directory -> do
         devNull <- openFile "/dev/null" WriteMode
-        void (spawnOwnedUsing defaultParentDeath noHooks{inChild = InChildStops} "touch" [directory </> "ran"] devNull)
+        void (spawnOwnedUsing kernelSignal noHooks{inChild = InChildStops} "touch" [directory </> "ran"] devNull)
         forever (threadDelay 1_000_000)
   where
     run strategy command args out = do
@@ -109,17 +121,25 @@ report value = case read value of
 spec :: Spec
 spec = do
     describe "between the fork and the command" $ do
-        forM_ mechanisms $ \(name, strategy) ->
+        it "the default mechanism is the kernel's signal on Linux and the guardian elsewhere" $
+            defaultParentDeath `shouldBe` if os == "linux" then ParentDeathSignal 9 else ParentWatcher
+        forM_ mechanisms $ \(name, strategy) -> do
             it ("the child has one thread, " <> name) $
                 needingProc $
-                    withMarker $ \marker -> do
-                        (seen, owned) <- holding strategy marker $ \child -> do
-                            threads <- length <$> listDirectory ("/proc/" <> show child <> "/task")
-                            stillHeld <- isHeld strategy child
-                            pure (threads, stillHeld)
-                        ran <- appears marker
-                        stopOwned owned
-                        (seen, ran) `shouldBe` ((1, True), True)
+                    withMarker $ \marker ->
+                        holding strategy noHooks marker (countThreads strategy) $ \seen _ -> do
+                            ran <- appears marker
+                            (seen, ran) `shouldBe` ((1, True), True)
+            forM_ lapses $ \(lapse, extra, patience, look) ->
+                it (lapse <> " leaves no child behind, " <> name) $
+                    needingProc $
+                        withMarker $ \marker -> do
+                            self <- getProcessID
+                            before <- childrenOf self
+                            outcome <-
+                                try (holdingWithin patience strategy extra marker look (\_ _ -> pure ()))
+                            left <- filter (`notElem` before) <$> childrenOf self
+                            (isLeft (outcome :: Either IOException ()), left) `shouldBe` (True, [])
         it "a signal sent to the child is the child's: the launcher's handler does not run and the command never does" $
             needingProc $
                 withMarker $ \marker -> do
@@ -131,15 +151,15 @@ spec = do
                             -- control: the handler does hear a signal sent to the launcher
                             getProcessID >>= signalProcess sigUSR1
                             control <- timeout 5_000_000 (takeMVar heard)
-                            (seen, owned) <- holding ParentWatcher marker $ \child -> do
-                                signalProcess sigUSR1 child
-                                fromChild <- timeout 1_000_000 (takeMVar heard)
-                                ended <- timeout 5_000_000 (waitFor (hasEnded child))
-                                pure (isNothing fromChild, isJust ended)
-                            ending <- timeout 10_000_000 (awaitEnd owned)
-                            ran <- doesFileExist marker
-                            stopOwned owned
-                            (isJust control, seen, ending, ran) `shouldBe` (True, (True, True), Just (Signalled sigUSR1), False)
+                            let signalled child = do
+                                    signalProcess sigUSR1 child
+                                    fromChild <- timeout 1_000_000 (takeMVar heard)
+                                    ended <- timeout 5_000_000 (waitFor (hasEnded child))
+                                    pure (isNothing fromChild, isJust ended)
+                            holding ParentWatcher noHooks marker signalled $ \seen owned -> do
+                                ending <- timeout 10_000_000 (awaitEnd owned)
+                                ran <- doesFileExist marker
+                                (isJust control, seen, ending, ran) `shouldBe` (True, (True, True), Just (Signalled sigUSR1), False)
         forM_ [("never runs when its launcher was killed meanwhile", True), ("runs when its launcher is still there (control)", False)] $
             \(outcome, lose) ->
                 it ("the command of a stopped child " <> outcome) $
@@ -147,16 +167,11 @@ spec = do
                         withSystemTempDirectory "owned-stopped" $ \root -> do
                             let marker = root </> "ran"
                             launcher <- startLauncher [] (StoppedStart root)
-                            launcherPid <- getPid launcher >>= maybe (ioError (userError "the launcher is gone")) pure
-                            -- a child the example did not find is still stopped: kill it before its launcher, which would leave it stopped for good
-                            let cleanUp = do
-                                    childrenOf launcherPid >>= mapM_ killIfOurs
-                                    terminateProcess launcher
-                                    void (waitForProcess launcher)
-                            ran <- flip finally cleanUp $ do
-                                child <- heldChildOf launcherPid defaultParentDeath []
+                            ran <- flip finally (endLauncher launcher) $ do
+                                launcherPid <- getPid launcher >>= maybe (ioError (userError "the launcher is gone")) pure
+                                child <- heldChildOf 10_000_000 launcherPid kernelSignal []
                                 flip finally (killIfOurs child) $ do
-                                    when lose $ signalProcess sigKILL launcherPid >> void (waitForProcess launcher)
+                                    when lose $ signalProcess sigKILL launcherPid >> reap launcher
                                     signalProcess sigCONT child
                                     ended <- timeout 10_000_000 (waitFor (hasEnded child))
                                     ran <- if lose then doesFileExist marker else appears marker
@@ -167,31 +182,35 @@ spec = do
             signalsSeen "--ignore-signal=USR1" ignored 9
         it "the signals its launcher blocks, and none of its handlers" $
             signalsSeen "--block-signal=USR2" blocked 11
-        it "the forking thread has the signal mask after the fork that it had before" $ needingProc $ do
-            forM_ mechanisms $ \(_, strategy) -> do
-                -- a start takes the log handle over, so each needs its own
-                devNull <- openFile "/dev/null" WriteMode
-                sampled <- newEmptyMVar
-                owned <-
-                    spawnOwnedUsing strategy noHooks{beforeFork = currentThread >>= putMVar sampled} "sleep" ["300"] devNull
-                (thread, before) <- takeMVar sampled
-                -- read while the thread lives: stopping the command ends it
-                after <- readFile ("/proc/self/task/" <> thread <> "/status") >>= evaluate . blocked . signalSets
-                stopOwned owned
-                after `shouldBe` before
-        forM_ [("", False), (", closing them one by one", True)] $ \(how, byLoop) ->
-            it ("descriptors 0, 1 and 2 only, whatever its launcher holds open, above 1000 and above its limit" <> how) $
-                needingProc $
-                    withHighDescriptor $ do
-                        forM_ mechanisms $ \(_, strategy) -> do
+        forM_ mechanisms $ \(name, strategy) ->
+            it ("the forking thread has the signal mask after the fork that it had before, " <> name) $
+                needingProc $ do
+                    devNull <- openFile "/dev/null" WriteMode
+                    sampled <- newEmptyMVar
+                    let sample = noHooks{beforeFork = currentThread >>= putMVar sampled}
+                    bracket (spawnOwnedUsing strategy sample "sleep" ["300"] devNull) stopOwned $ \_ -> do
+                        (thread, before) <-
+                            timeout 10_000_000 (takeMVar sampled) >>= maybe (ioError (userError "the forking thread was not sampled")) pure
+                        -- read while the thread lives: stopping the command ends it
+                        after <- readFile ("/proc/self/task/" <> thread <> "/status") >>= evaluate . blocked . signalSets
+                        after `shouldBe` before
+        forM_ mechanisms $ \(name, strategy) ->
+            forM_ [("", False), (", closing them one by one", True)] $ \(how, byLoop) ->
+                it ("descriptors 0, 1 and 2 only, whatever its launcher holds open, above 1000 and above its limit, " <> name <> how) $
+                    needingProc $
+                        withHighDescriptor $ do
                             devNull <- openFile "/dev/null" WriteMode
-                            owned <- spawnOwnedUsing strategy noHooks{closeByLoop = byLoop} "sleep" ["300"] devNull
-                            let held = sort <$> listDirectory ("/proc/" <> show (ownedPid owned) <> "/fd")
-                            -- the command may hold files of its own while it loads; one it was handed never goes away
-                            _ <- timeout 5_000_000 (waitFor ((== ["0", "1", "2"]) <$> held))
-                            descriptors <- held
-                            stopOwned owned
-                            descriptors `shouldBe` ["0", "1", "2"]
+                            let start = spawnOwnedUsing strategy noHooks{closeByLoop = byLoop} "sleep" ["300"] devNull
+                            bracket start stopOwned $ \owned -> do
+                                seen <- newIORef []
+                                let expected = ["0", "1", "2"]
+                                    -- the command may hold files of its own while it loads; one it was handed never goes away
+                                    look = do
+                                        held <- sort <$> listDirectory ("/proc/" <> show (ownedPid owned) <> "/fd")
+                                        writeIORef seen held
+                                        pure (held == expected)
+                                _ <- timeout 5_000_000 (waitFor look)
+                                readIORef seen >>= (`shouldBe` expected)
         it "both its streams on the log when the log handle is descriptor 1" $
             needingProc $
                 withSystemTempDirectory "owned-log" $ \root -> do
@@ -204,25 +223,25 @@ spec = do
         forM_ mechanisms $ \(name, strategy) -> do
             let runs entries = withPath entries $ \marker -> do
                     devNull <- openFile "/dev/null" WriteMode
-                    owned <- spawnOwnedWith strategy "owned-tool" [] devNull
-                    ran <- appears marker
-                    stopOwned owned
-                    ran `shouldBe` True
+                    bracket (spawnOwnedWith strategy "owned-tool" [] devNull) stopOwned $ \_ ->
+                        appears marker >>= (`shouldBe` True)
+                script = "#!/bin/sh\n\"$TOUCH\" \"$MARKER\"\n"
             it ("is the first file of that name in PATH that may be executed, " <> name) $
-                runs [Tool 0o644 "exit 1\n", Tool 0o755 "#!/bin/sh\ntouch \"$MARKER\"\n"]
+                runs [Tool 0o644 "exit 1\n", Tool 0o755 script]
             it ("is found past a plain file standing in PATH, " <> name) $
-                runs [PlainFile, Tool 0o755 "#!/bin/sh\ntouch \"$MARKER\"\n"]
+                runs [PlainFile, Tool 0o755 script]
             it ("is run by the shell when it is a script that names no interpreter, " <> name) $
-                runs [Tool 0o755 "touch \"$MARKER\"\n"]
+                runs [Tool 0o755 "\"$TOUCH\" \"$MARKER\"\n"]
             it ("is refused as not permitted when the only file of that name may not be executed, " <> name) $
-                withPath [Tool 0o644 "touch \"$MARKER\"\n", EmptyDirectory] $ \marker -> do
+                withPath [Tool 0o644 script, EmptyDirectory] $ \marker -> do
                     refused strategy noHooks "owned-tool" ["permission denied"]
                     doesFileExist marker >>= (`shouldBe` False)
     describe "a start that fails says at which step and why" $ do
         it "the session" $
-            refused defaultParentDeath noHooks{inChild = InChildLeadsGroup} "true" ["createSession", "permission denied"]
+            refused kernelSignal noHooks{inChild = InChildLeadsGroup} "true" ["createSession", "permission denied"]
         it "the parent-death setup" $
-            refused (ParentDeathSignal 1000) noHooks "true" ["prctl(PR_SET_PDEATHSIG)", "invalid argument"]
+            refused (ParentDeathSignal 1000) noHooks "true" $
+                if os == "linux" then ["prctl(PR_SET_PDEATHSIG)", "invalid argument"] else ["not available on this platform"]
         forM_ mechanisms $ \(name, strategy) ->
             it ("the command, " <> name) $
                 refused strategy noHooks "no-such-command-anywhere" ["executeFile", "does not exist"]
@@ -265,45 +284,104 @@ startLauncher wrapper role = do
                 }
     pure launcher
 
--- | Wait a minute at most for the launcher to end by itself.
+-- | Wait a minute at most for the launcher to end by itself, successfully.
 finished :: ProcessHandle -> IO ()
 finished launcher = do
     ended <- timeout 60_000_000 (waitForProcess launcher)
-    when (null ended) $ do
-        terminateProcess launcher
-        void (waitForProcess launcher)
-        expectationFailure "the launcher did not end"
+    case ended of
+        Just code -> code `shouldBe` ExitSuccess
+        Nothing -> do
+            getPid launcher >>= mapM_ (signalProcess sigKILL)
+            reap launcher
+            expectationFailure "the launcher did not end"
 
-{- | Start @touch marker@ with its child held before the command, run the action on the held child, let the child go and give what the action saw with
-what the start returned. A child that is still held when anything fails is killed.
+-- | Collect a launcher that was killed, ten seconds at most.
+reap :: ProcessHandle -> IO ()
+reap launcher =
+    timeout 10_000_000 (waitForProcess launcher) >>= maybe (expectationFailure "the launcher did not end when killed") (const (pure ()))
+
+{- | End a launcher and any child it has, if it is still there: stopped first, so that it can fork no more while its children are looked for. A child
+left stopped would stay so for good.
 -}
-holding :: ParentDeath -> FilePath -> (ProcessID -> IO a) -> IO (a, OwnedProcess)
-holding strategy marker look = do
+endLauncher :: ProcessHandle -> IO ()
+endLauncher launcher =
+    getPid launcher >>= mapM_ end
+  where
+    end pid = do
+        signalProcess sigSTOP pid
+        (childrenOf pid >>= mapM_ killIfOurs)
+            `finally` (signalProcess sigKILL pid >> reap launcher)
+
+{- | Start @touch marker@ with its child held before the command, run the first action on the held child, let the child go and run the second on what
+the first saw and the start returned. On every way out the start is brought to its end and what it returned is stopped.
+-}
+holding :: ParentDeath -> Hooks -> FilePath -> (ProcessID -> IO a) -> (a -> OwnedProcess -> IO b) -> IO b
+holding = holdingWithin 10_000_000
+
+-- | 'holding', looking for the held child that many microseconds.
+holdingWithin :: Int -> ParentDeath -> Hooks -> FilePath -> (ProcessID -> IO a) -> (a -> OwnedProcess -> IO b) -> IO b
+holdingWithin patience strategy extra marker look andThen = do
     devNull <- openFile "/dev/null" WriteMode
     gate <- newEmptyMVar
+    forkedAs <- newEmptyMVar
     self <- getProcessID
     before <- childrenOf self
-    let (hooks, letGo) = case strategy of
-            ParentWatcher -> (noHooks{beforeGuardian = takeMVar gate}, \_ -> void (tryPutMVar gate ()))
-            ParentDeathSignal _ -> (noHooks{inChild = InChildStops}, signalProcess sigCONT)
-        clean = do
-            childrenOf self >>= mapM_ killIfOurs . filter (`notElem` before)
-            void (tryPutMVar gate ())
-    starting <- async (spawnOwnedUsing strategy hooks "touch" [marker] devNull)
-    flip onException clean $ do
-        child <- heldChildOf self strategy before
-        seen <- look child
-        letGo child
-        returned <- timeout 20_000_000 (wait starting)
-        owned <- maybe (ioError (userError "the start did not return after the child was let go")) pure returned
-        pure (seen, owned)
+    let (holds, letGo) = case strategy of
+            ParentWatcher -> (extra{beforeGuardian = takeMVar gate}, \_ -> void (tryPutMVar gate ()))
+            ParentDeathSignal _ -> (extra{inChild = InChildStops}, signalProcess sigCONT)
+        hooks = holds{afterFork = void . tryPutMVar forkedAs}
+    bracket
+        (async (try (spawnOwnedUsing strategy hooks "touch" [marker] devNull)))
+        (endStart (void (tryPutMVar gate ())) (tryReadMVar forkedAs))
+        $ \starting -> do
+            child <- heldChildOf patience self strategy before
+            seen <- look child
+            letGo child
+            returned <- timeout 20_000_000 (wait starting)
+            case returned of
+                Just (Right owned) -> andThen seen owned
+                Just (Left problem) -> throwIO problem
+                Nothing -> ioError (userError "the start did not return after the child was let go")
 
-{- | The one child of the process that was not there before and is held before its command, waiting ten seconds at most for there to be exactly one;
+{- | Bring a start to its end and stop what it returned. While it has not returned, a child it forked is killed, stopped or not, as soon as its number is
+known, so that the start can return.
+-}
+endStart :: IO () -> IO (Maybe ProcessID) -> Async (Either IOException OwnedProcess) -> IO ()
+endStart release forkedChild starting = do
+    release
+    outcome <- timeout 30_000_000 settle
+    case outcome of
+        Nothing -> expectationFailure "the start did not come to an end"
+        Just (Right owned) -> stopOwned owned
+        Just (Left _) -> pure ()
+  where
+    settle =
+        poll starting >>= \case
+            Just returned -> either throwIO pure returned
+            Nothing -> do
+                forkedChild >>= mapM_ killIfOurs
+                threadDelay 100_000
+                settle
+
+-- | How many threads a held child has, and whether it is still held once they are counted.
+countThreads :: ParentDeath -> ProcessID -> IO (Int, Bool)
+countThreads strategy child = do
+    threads <- length <$> listDirectory ("/proc/" <> show child <> "/task")
+    (,) threads <$> isHeld strategy child
+
+-- | Ways an example that holds a child can fail while the start is under way: what differs from a run that succeeds.
+lapses :: [(String, Hooks, Int, ProcessID -> IO ())]
+lapses =
+    [ ("giving up before the child is forked", noHooks{beforeFork = threadDelay 1_000_000}, 200_000, \_ -> pure ())
+    , ("a failure while the held child is looked at", noHooks, 10_000_000, \_ -> ioError (userError "the look failed"))
+    ]
+
+{- | The one child of the process that was not there before and is held before its command, waiting that long at most for there to be exactly one;
 none is a failure.
 -}
-heldChildOf :: ProcessID -> ParentDeath -> [ProcessID] -> IO ProcessID
-heldChildOf parent strategy before = do
-    found <- timeout 10_000_000 loop
+heldChildOf :: Int -> ProcessID -> ParentDeath -> [ProcessID] -> IO ProcessID
+heldChildOf patience parent strategy before = do
+    found <- timeout patience loop
     maybe (ioError (userError "no child was held before its command")) pure found
   where
     loop = do
@@ -325,11 +403,12 @@ isHeld strategy pid = do
             ours && session == show pid && (strategy == ParentWatcher || state == "T")
         _ -> False
 
+-- | Whether the process runs this program: not if it is gone or has ended. Any other failure to look is a failure.
 runsThisProgram :: ProcessID -> IO Bool
 runsThisProgram pid = do
     own <- getSymbolicLinkTarget "/proc/self/exe"
-    image <- try (getSymbolicLinkTarget ("/proc/" <> show pid <> "/exe"))
-    pure (either (const False) (== own) (image :: Either IOException FilePath))
+    image <- tryJust (guard . isDoesNotExistError) (getSymbolicLinkTarget ("/proc/" <> show pid <> "/exe"))
+    pure (either (const False) (== own) image)
 
 -- | Kill a process that still runs this program, and no other that may have taken its number, and see it end.
 killIfOurs :: ProcessID -> IO ()
@@ -364,7 +443,9 @@ data Entry
     | -- | a directory without the tool
       EmptyDirectory
 
--- | Put the entries at the front of @PATH@, in order, and name in @MARKER@ the file the tool creates when it runs. @PATH@ is restored afterwards.
+{- | Make @PATH@ the entries and nothing else, name in @MARKER@ the file the tool creates when it runs and in @TOUCH@ the program that creates it. All
+three are restored afterwards.
+-}
 withPath :: [Entry] -> (FilePath -> IO a) -> IO a
 withPath entries action =
     withSystemTempDirectory "owned-path" $ \root -> do
@@ -378,31 +459,41 @@ withPath entries action =
                 PlainFile -> writeFile place "not a directory\n"
                 EmptyDirectory -> createDirectory place
             pure place
+        touch <- findExecutable "touch" >>= maybe (ioError (userError "no touch in PATH")) pure
         let marker = root </> "ran"
+            names = ["PATH", "MARKER", "TOUCH"]
+            restore name = maybe (unsetEnv name) (setEnv name)
         bracket
-            (fromMaybe "" <$> lookupEnv "PATH")
-            (setEnv "PATH")
-            $ \path -> do
-                setEnv "PATH" (intercalate ":" (places <> [path]))
+            (mapM lookupEnv names)
+            (zipWithM_ restore names)
+            $ \_ -> do
+                setEnv "PATH" (intercalate ":" places)
                 setEnv "MARKER" marker
+                setEnv "TOUCH" touch
                 action marker
 
-{- | Hold descriptor 1500 open and inheritable, and set the soft open-file limit back below it, so that it is above any fixed bound of 1024 and above
-the limit at the time of the start. The limit is restored afterwards.
+{- | Hold a descriptor above 1024 open and inheritable, and set the soft open-file limit back below it, so that it is above any fixed bound of 1024 and
+above the limit at the time of the start. The limit is restored afterwards.
 -}
 withHighDescriptor :: IO a -> IO a
 withHighDescriptor action = do
     original <- getResourceLimit ResourceOpenFiles
-    let room = case hardLimit original of
-            ResourceLimit most -> most >= 4096
+    let enough = case hardLimit original of
+            ResourceLimit most -> most >= 1501
             ResourceLimitInfinity -> True
             ResourceLimitUnknown -> False
-    unless room (expectationFailure "the hard open-file limit is below 4096: no descriptor above 1000 can be held")
+    unless enough (expectationFailure "the hard open-file limit is below 1501: no descriptor up to 1500 can be held")
+    free <- filterM (fmap not . isOpen) [1500, 1499 .. 1025]
+    target <- case free of
+        first : _ -> pure first
+        [] -> ioError (userError "every descriptor from 1025 to 1500 is in use")
     let limit soft = setResourceLimit ResourceOpenFiles original{softLimit = ResourceLimit soft}
-    bracket
-        (limit 4096 >> dupTo stdError 1500)
-        (\high -> closeFd high >> setResourceLimit ResourceOpenFiles original)
-        (const (limit 1024 >> action))
+    flip finally (setResourceLimit ResourceOpenFiles original) $ do
+        limit 1501
+        bracket (dupTo stdError target) closeFd $ \_ -> limit 1024 >> action
+  where
+    isOpen :: Fd -> IO Bool
+    isOpen descriptor = isRight <$> (try (queryFdOption descriptor CloseOnExec) :: IO (Either IOException Bool))
 
 -- | A file name in a directory of its own, for a command to create.
 withMarker :: (FilePath -> IO a) -> IO a
@@ -441,13 +532,13 @@ childrenOf parent = do
   where
     childOfParent = maybe False ((== [show parent]) . take 1 . drop 1)
 
--- | The fields of a process's @stat@ that follow its name: state, parent, group, session and on. 'Nothing' for a process that is gone.
+-- | The fields of a process's @stat@ that follow its name: state, parent, group, session and on. 'Nothing' for a process that is gone, and only then.
 statFields :: ProcessID -> IO (Maybe [String])
 statFields pid = do
-    stat <- try (readFile ("/proc/" <> show pid <> "/stat") >>= \text -> length text `seq` pure text)
-    pure $ case stat :: Either IOException String of
-        Right text -> Just (words (drop 1 (dropWhile (/= ')') text)))
-        Left _ -> Nothing
+    stat <-
+        tryJust (guard . isDoesNotExistError) $
+            readFile ("/proc/" <> show pid <> "/stat") >>= \text -> length text `seq` pure text
+    pure $ either (const Nothing) (Just . words . drop 1 . dropWhile (/= ')')) stat
 
 -- | The examples read @/proc@; where there is none they are pending, not failing.
 needingProc :: IO () -> IO ()
