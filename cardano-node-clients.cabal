@@ -471,6 +471,7 @@ test-suite e2e-tests
     Cardano.Node.Client.E2E.Issue97ReproSpec
     Cardano.Node.Client.E2E.N2CFullSpec
     Cardano.Node.Client.E2E.NodeDiesWithLauncherSpec
+    Cardano.Node.Client.E2E.OwnedCommandSpec
     Cardano.Node.Client.E2E.ProviderSpec
     Cardano.Node.Client.E2E.PV11GovernanceSpec
     Cardano.Node.Client.E2E.RestartHookSpec

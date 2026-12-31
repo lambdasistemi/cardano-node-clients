@@ -149,6 +149,10 @@ data Hooks = Hooks
     -- ^ run by the launching thread before the guardian is forked; a failure of it stands for a failed fork
     , inGuardian :: IO ()
     -- ^ run in the guardian once forked, before it reports itself ready
+    , beforeFork :: IO ()
+    -- ^ run by the launching thread just before it forks the child
+    , closeByLoop :: Bool
+    -- ^ close the descriptors above 2 one by one, as where no single call closes them all
     }
 
 -- | What a test can ask of the child while it sets itself up: a closed list, because nothing of the caller's runs between the fork and the command.
@@ -163,7 +167,15 @@ data InChild
 
 -- | No hooks.
 noHooks :: Hooks
-noHooks = Hooks{inChild = InChildNothing, beforeReadinessPipe = pure (), beforeGuardian = pure (), inGuardian = pure ()}
+noHooks =
+    Hooks
+        { inChild = InChildNothing
+        , beforeReadinessPipe = pure ()
+        , beforeGuardian = pure ()
+        , inGuardian = pure ()
+        , beforeFork = pure ()
+        , closeByLoop = False
+        }
 
 {- | What one launch owns while it is starting: every descriptor it opened and every child it forked, each released at most once. They are released on
 every way the start can fail, an exception included, and forgotten only when the start has succeeded.
@@ -249,6 +261,7 @@ spawnOwnedUsing strategy hooks command args logH = do
             setFdOption (ownedFd reportW) CloseOnExec True
             -- the start signal: the child runs the command only after a byte arrives here
             (goR, goW) <- ownPipe ownership
+            beforeFork hooks
             pid <- mask_ $ do
                 forked <- forkProcess $ do
                     closeFd (ownedFd reportR)
