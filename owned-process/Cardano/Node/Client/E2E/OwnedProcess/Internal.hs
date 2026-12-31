@@ -228,6 +228,8 @@ data Hooks = Hooks
     -- ^ run by the launching thread just before it forks the child
     , afterFork :: ProcessID -> IO ()
     -- ^ run by the launching thread once the child is forked and owned, with its number
+    , startClosed :: Fd -> IO ()
+    -- ^ run by the launching thread once it has closed its end of the start pipe without writing to it, with the number that end had
     , closeByLoop :: Bool
     -- ^ close the descriptors above 2 one by one, as where no single call closes them all
     }
@@ -252,6 +254,7 @@ noHooks =
         , inGuardian = pure ()
         , beforeFork = pure ()
         , afterFork = \_ -> pure ()
+        , startClosed = \_ -> pure ()
         , closeByLoop = False
         }
 
@@ -380,13 +383,19 @@ spawnOwnedUsing strategy hooks command args logH = do
             closeOwned reportW
             closeOwned goR
             guardian <- case strategy of
-                ParentDeathSignal _ -> closeOwned goW >> pure Nothing
-                ParentWatcher -> Just <$> startGuardian ownership parent pid reportR goW
-            -- supervision is established: let the command run
-            void . try @IOException $ do
-                goHandle <- handOver goW
-                hPutStr goHandle "G"
-                hClose goHandle
+                -- the signal is armed by the child itself, which waits for nothing: the pipe is closed, and its number may be anyone's after that
+                ParentDeathSignal _ -> do
+                    closeOwned goW
+                    startClosed hooks (ownedFd goW)
+                    pure Nothing
+                ParentWatcher -> do
+                    started' <- startGuardian ownership parent pid reportR goW
+                    -- supervision is established: let the command run
+                    void . try @IOException $ do
+                        goHandle <- handOver goW
+                        hPutStr goHandle "G"
+                        hClose goHandle
+                    pure (Just started')
             -- a record of two words, or nothing: nothing is a started command
             problem <- bracket (handOver reportR) hClose $ \reportHandle -> do
                 hSetBinaryMode reportHandle True

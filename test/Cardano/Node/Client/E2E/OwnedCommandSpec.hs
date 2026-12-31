@@ -65,7 +65,7 @@ import System.IO.Error (isDoesNotExistError)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Info (os)
 import System.Posix.Files (setFileMode)
-import System.Posix.IO (FdOption (CloseOnExec), closeFd, dupTo, queryFdOption, setFdOption, stdError, stdOutput)
+import System.Posix.IO (FdOption (CloseOnExec), closeFd, dupTo, handleToFd, queryFdOption, setFdOption, stdError, stdOutput)
 import System.Posix.Process (getProcessID)
 import System.Posix.Resource (Resource (ResourceOpenFiles), ResourceLimit (..), ResourceLimits (..), getResourceLimit, setResourceLimit)
 import System.Posix.Signals (Handler (Catch), installHandler, sigCONT, sigKILL, sigSTOP, sigUSR1, signalProcess)
@@ -193,6 +193,23 @@ spec = do
                     ended <- timeout 10_000_000 (waitFor (hasEnded child))
                     uncollected <- getPid launcher
                     (outcome, isJust ended, uncollected) `shouldBe` (Left Lapse :: Either Lapse (), True, Nothing)
+        when (os == "linux") $
+            it "writes nothing to a descriptor that took the number of the start pipe it had closed" $
+                withSystemTempDirectory "owned-number" $ \root -> do
+                    let other = root </> "other"
+                    taken <- newIORef Nothing
+                    -- what another thread of the launcher may do at that moment: open something, and get that number
+                    let takeNumber number = do
+                            opened <- openFile other WriteMode >>= handleToFd
+                            unless (opened == number) $ dupTo opened number >> closeFd opened
+                            writeIORef taken (Just number)
+                    devNull <- openFile "/dev/null" WriteMode
+                    bracket (spawnOwnedUsing kernelSignal noHooks{startClosed = takeNumber} "true" [] devNull) stopOwned $ \_ -> do
+                        number <- readIORef taken >>= maybe (ioError (userError "the number was not taken")) pure
+                        stillOpen <- isRight <$> (try (queryFdOption number CloseOnExec) :: IO (Either IOException Bool))
+                        written <- readFile other >>= \text -> length text `seq` pure text
+                        when stillOpen $ closeFd number
+                        (stillOpen, written) `shouldBe` (True, "")
     describe "what an owned command is given" $ do
         it "the signals its launcher ignores, and none of its handlers" $
             signalsSeen "--ignore-signal=USR1" ignored 9
