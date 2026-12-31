@@ -26,8 +26,9 @@ module Cardano.Node.Client.E2E.NodeDiesWithLauncherSpec (
 ) where
 
 import Cardano.Node.Client.E2E.Devnet (withCardanoNode)
-import Cardano.Node.Client.E2E.OwnedProcess (
+import Cardano.Node.Client.E2E.OwnedProcess.Internal (
     Hooks (..),
+    InChild (..),
     OwnedProcess,
     ParentDeath (..),
     defaultParentDeath,
@@ -48,7 +49,7 @@ import System.FilePath ((</>))
 import System.IO (Handle, IOMode (WriteMode), openFile)
 import System.IO.Temp (withSystemTempDirectory)
 import System.Posix.IO (closeFd, dup, stdError)
-import System.Posix.Process (createProcessGroupFor, getProcessID)
+import System.Posix.Process (getProcessID)
 import System.Posix.Resource (Resource (ResourceOpenFiles), ResourceLimit (ResourceLimit), ResourceLimits (..), getResourceLimit, setResourceLimit)
 import System.Posix.Signals (Signal, sigABRT, sigKILL, sigTERM, signalProcess)
 import System.Posix.Types (Fd)
@@ -114,7 +115,7 @@ spec = do
             refusedBefore
                 ""
                 ( \devNull marker ->
-                    spawnOwnedUsing defaultParentDeath noHooks{inChild = getProcessID >>= void . createProcessGroupFor} "touch" [marker] devNull
+                    spawnOwnedUsing defaultParentDeath noHooks{inChild = InChildLeadsGroup} "touch" [marker] devNull
                 )
         it "an unavailable command is still reported to the caller" $
             refusedBefore "" (\devNull _ -> spawnOwnedWith defaultParentDeath "no-such-command-anywhere" [] devNull)

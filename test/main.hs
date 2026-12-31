@@ -14,6 +14,7 @@ import Cardano.Node.Client.E2E.HorizonSpec qualified as HorizonSpec
 import Cardano.Node.Client.E2E.Issue97ReproSpec qualified as Issue97ReproSpec
 import Cardano.Node.Client.E2E.N2CFullSpec qualified as N2CFullSpec
 import Cardano.Node.Client.E2E.NodeDiesWithLauncherSpec qualified as NodeDiesWithLauncherSpec
+import Cardano.Node.Client.E2E.OwnedCommandSpec qualified as OwnedCommandSpec
 import Cardano.Node.Client.E2E.PV11GovernanceSpec qualified as PV11GovernanceSpec
 import Cardano.Node.Client.E2E.ProviderSpec qualified as ProviderSpec
 import Cardano.Node.Client.E2E.RestartHookSpec qualified as RestartHookSpec
@@ -22,9 +23,11 @@ import Cardano.Node.Client.E2E.UTxOIndexerReconnectSpec qualified as UTxOIndexer
 main :: IO ()
 main = do
     helper <- lookupEnv NodeDiesWithLauncherSpec.holdVariable
-    case helper of
-        Just what -> NodeDiesWithLauncherSpec.hold what
-        Nothing -> hspec specs
+    reporter <- lookupEnv OwnedCommandSpec.reportVariable
+    case (helper, reporter) of
+        (Just what, _) -> NodeDiesWithLauncherSpec.hold what
+        (Nothing, Just directory) -> OwnedCommandSpec.report directory
+        (Nothing, Nothing) -> hspec specs
 
 specs :: Spec
 specs = do
@@ -43,3 +46,4 @@ specs = do
     DevnetStartSpec.spec
     RestartHookSpec.spec
     NodeDiesWithLauncherSpec.spec
+    OwnedCommandSpec.spec
