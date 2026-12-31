@@ -1,3 +1,4 @@
+{-# LANGUAGE DeriveAnyClass #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE NumericUnderscores #-}
 
@@ -42,17 +43,17 @@ import Cardano.Node.Client.E2E.OwnedProcess.Internal (
  )
 import Control.Concurrent (threadDelay)
 import Control.Concurrent.Async (Async, async, poll, wait)
-import Control.Concurrent.MVar (newEmptyMVar, putMVar, takeMVar, tryPutMVar, tryReadMVar)
-import Control.Exception (IOException, bracket, evaluate, finally, throwIO, try, tryJust)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, readMVar, takeMVar, tryPutMVar, tryReadMVar)
+import Control.Exception (Exception, IOException, bracket, evaluate, finally, throwIO, try, tryJust)
 import Control.Monad (filterM, forM, forM_, forever, guard, unless, void, when, zipWithM_)
 import Data.Bits (testBit)
 import Data.Char (isDigit)
-import Data.Either (isLeft, isRight)
-import Data.IORef (newIORef, readIORef, writeIORef)
+import Data.Either (isRight)
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.List (intercalate, isInfixOf, sort)
 import Data.Maybe (isJust, isNothing)
 import Numeric (readHex)
-import System.Directory (createDirectory, doesDirectoryExist, doesFileExist, findExecutable, getSymbolicLinkTarget, listDirectory)
+import System.Directory (createDirectory, doesDirectoryExist, doesFileExist, findExecutable, getSymbolicLinkTarget, listDirectory, renameFile)
 import System.Environment (getEnvironment, getExecutablePath, lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (ExitSuccess))
 import System.FilePath (takeFileName, (</>))
@@ -110,7 +111,10 @@ report value = case read value of
             run strategy "sh" ["-c", "echo to-output; echo to-error >&2"] logH
     StoppedStart directory -> do
         devNull <- openFile "/dev/null" WriteMode
-        void (spawnOwnedUsing kernelSignal noHooks{inChild = InChildStops} "touch" [directory </> "ran"] devNull)
+        let record child = do
+                writeFile (directory </> "child.part") (show child)
+                renameFile (directory </> "child.part") (directory </> "child")
+        void (spawnOwnedUsing kernelSignal noHooks{inChild = InChildStops, afterFork = record} "touch" [directory </> "ran"] devNull)
         forever (threadDelay 1_000_000)
   where
     run strategy command args out = do
@@ -130,16 +134,12 @@ spec = do
                         holding strategy noHooks marker (countThreads strategy) $ \seen _ -> do
                             ran <- appears marker
                             (seen, ran) `shouldBe` ((1, True), True)
-            forM_ lapses $ \(lapse, extra, patience, look) ->
-                it (lapse <> " leaves no child behind, " <> name) $
-                    needingProc $
-                        withMarker $ \marker -> do
-                            self <- getProcessID
-                            before <- childrenOf self
-                            outcome <-
-                                try (holdingWithin patience strategy extra marker look (\_ _ -> pure ()))
-                            left <- filter (`notElem` before) <$> childrenOf self
-                            (isLeft (outcome :: Either IOException ()), left) `shouldBe` (True, [])
+            forM_ [("giving up before the child is forked", BeforeTheFork), ("a failure while the held child is looked at", DuringTheLook)] $
+                \(lapse, point) ->
+                    it (lapse <> " leaves no child behind, " <> name) $
+                        needingProc $
+                            withMarker $
+                                \marker -> givingUp point strategy marker
         it "a signal sent to the child is the child's: the launcher's handler does not run and the command never does" $
             needingProc $
                 withMarker $ \marker -> do
@@ -170,13 +170,26 @@ spec = do
                             ran <- flip finally (endLauncher launcher) $ do
                                 launcherPid <- getPid launcher >>= maybe (ioError (userError "the launcher is gone")) pure
                                 child <- heldChildOf 10_000_000 launcherPid kernelSignal []
-                                flip finally (killIfOurs child) $ do
+                                gone <- newIORef False
+                                flip finally (readIORef gone >>= \seen -> unless seen (killIfOurs child)) $ do
                                     when lose $ signalProcess sigKILL launcherPid >> reap launcher
                                     signalProcess sigCONT child
                                     ended <- timeout 10_000_000 (waitFor (hasEnded child))
+                                    writeIORef gone (isJust ended)
                                     ran <- if lose then doesFileExist marker else appears marker
                                     pure (isJust ended, ran)
                             ran `shouldBe` (True, not lose)
+        it "giving up on an outside launcher leaves neither it nor its stopped child" $
+            needingProc $
+                withSystemTempDirectory "owned-stopped" $ \root -> do
+                    launcher <- startLauncher [] (StoppedStart root)
+                    outcome <- try $ flip finally (endLauncher launcher) $ do
+                        appears (root </> "child") >>= (`shouldBe` True)
+                        throwIO Lapse
+                    child <- read <$> readFile (root </> "child")
+                    ended <- timeout 10_000_000 (waitFor (hasEnded child))
+                    uncollected <- getPid launcher
+                    (outcome, isJust ended, uncollected) `shouldBe` (Left Lapse :: Either Lapse (), True, Nothing)
     describe "what an owned command is given" $ do
         it "the signals its launcher ignores, and none of its handlers" $
             signalsSeen "--ignore-signal=USR1" ignored 9
@@ -241,7 +254,7 @@ spec = do
             refused kernelSignal noHooks{inChild = InChildLeadsGroup} "true" ["createSession", "permission denied"]
         it "the parent-death setup" $
             refused (ParentDeathSignal 1000) noHooks "true" $
-                if os == "linux" then ["prctl(PR_SET_PDEATHSIG)", "invalid argument"] else ["not available on this platform"]
+                if defaultParentDeath == ParentWatcher then ["not available on this platform"] else ["prctl(PR_SET_PDEATHSIG)", "invalid argument"]
         forM_ mechanisms $ \(name, strategy) ->
             it ("the command, " <> name) $
                 refused strategy noHooks "no-such-command-anywhere" ["executeFile", "does not exist"]
@@ -300,41 +313,62 @@ reap :: ProcessHandle -> IO ()
 reap launcher =
     timeout 10_000_000 (waitForProcess launcher) >>= maybe (expectationFailure "the launcher did not end when killed") (const (pure ()))
 
-{- | End a launcher and any child it has, if it is still there: stopped first, so that it can fork no more while its children are looked for. A child
-left stopped would stay so for good.
+{- | End a launcher and any child it has, if it is still there: stopped first and seen stopped, every thread of it, so that no fork is under way while
+its children are listed. A child left stopped would stay so for good. The launcher is killed and collected whatever the listing does.
 -}
 endLauncher :: ProcessHandle -> IO ()
 endLauncher launcher =
     getPid launcher >>= mapM_ end
   where
-    end pid = do
+    end pid = flip finally (signalProcess sigKILL pid >> reap launcher) $ do
         signalProcess sigSTOP pid
-        (childrenOf pid >>= mapM_ killIfOurs)
-            `finally` (signalProcess sigKILL pid >> reap launcher)
+        stopped <- timeout 10_000_000 (waitFor (allStopped pid))
+        when (isNothing stopped) $ expectationFailure "the launcher did not stop"
+        childrenOf pid >>= mapM_ killIfOurs
+    allStopped pid = do
+        threads <- listDirectory ("/proc/" <> show pid <> "/task")
+        states <- mapM (statFields . read) threads
+        pure (all (maybe True ((`elem` [["T"], ["Z"]]) . take 1)) states)
+
+-- | What an example learns of a start it holds a child of.
+data Trace = Trace
+    { cleaningUp :: MVar ()
+    -- ^ filled when the clean-up of the start begins
+    , forkedAs :: MVar ProcessID
+    -- ^ the child's number, from the fork
+    , cameToAnEnd :: MVar ()
+    -- ^ filled when the start has returned and what it returned is stopped
+    }
+
+newTrace :: IO Trace
+newTrace = Trace <$> newEmptyMVar <*> newEmptyMVar <*> newEmptyMVar
 
 {- | Start @touch marker@ with its child held before the command, run the first action on the held child, let the child go and run the second on what
 the first saw and the start returned. On every way out the start is brought to its end and what it returned is stopped.
 -}
 holding :: ParentDeath -> Hooks -> FilePath -> (ProcessID -> IO a) -> (a -> OwnedProcess -> IO b) -> IO b
-holding = holdingWithin 10_000_000
+holding strategy extra marker look andThen = do
+    trace <- newTrace
+    holdingWith trace strategy extra marker (pure ()) look andThen
 
--- | 'holding', looking for the held child that many microseconds.
-holdingWithin :: Int -> ParentDeath -> Hooks -> FilePath -> (ProcessID -> IO a) -> (a -> OwnedProcess -> IO b) -> IO b
-holdingWithin patience strategy extra marker look andThen = do
+-- | 'holding', with its trace, and an action to run before the child is waited for.
+holdingWith :: Trace -> ParentDeath -> Hooks -> FilePath -> IO () -> (ProcessID -> IO a) -> (a -> OwnedProcess -> IO b) -> IO b
+holdingWith trace strategy extra marker first look andThen = do
     devNull <- openFile "/dev/null" WriteMode
     gate <- newEmptyMVar
-    forkedAs <- newEmptyMVar
-    self <- getProcessID
-    before <- childrenOf self
     let (holds, letGo) = case strategy of
             ParentWatcher -> (extra{beforeGuardian = takeMVar gate}, \_ -> void (tryPutMVar gate ()))
             ParentDeathSignal _ -> (extra{inChild = InChildStops}, signalProcess sigCONT)
-        hooks = holds{afterFork = void . tryPutMVar forkedAs}
+        hooks = holds{afterFork = void . tryPutMVar (forkedAs trace)}
+        release = tryPutMVar (cleaningUp trace) () >> void (tryPutMVar gate ())
     bracket
         (async (try (spawnOwnedUsing strategy hooks "touch" [marker] devNull)))
-        (endStart (void (tryPutMVar gate ())) (tryReadMVar forkedAs))
+        (\starting -> endStart release (tryReadMVar (forkedAs trace)) starting >> void (tryPutMVar (cameToAnEnd trace) ()))
         $ \starting -> do
-            child <- heldChildOf patience self strategy before
+            first
+            child <- timeout 10_000_000 (readMVar (forkedAs trace)) >>= maybe (ioError (userError "no child was forked")) pure
+            held <- timeout 10_000_000 (waitFor (isHeld strategy child))
+            when (isNothing held) $ ioError (userError "the child was not held before its command")
             seen <- look child
             letGo child
             returned <- timeout 20_000_000 (wait starting)
@@ -342,6 +376,43 @@ holdingWithin patience strategy extra marker look andThen = do
                 Just (Right owned) -> andThen seen owned
                 Just (Left problem) -> throwIO problem
                 Nothing -> ioError (userError "the start did not return after the child was let go")
+
+-- | The failure the examples of clean-up throw, and the only one they accept.
+data Lapse = Lapse
+    deriving stock (Eq, Show)
+    deriving anyclass (Exception)
+
+-- | Where an example of clean-up gives up.
+data LapsePoint = BeforeTheFork | DuringTheLook
+
+{- | Give up on a held start at that point and see that the clean-up did its work: the very failure thrown comes out, a child was forked, the start came
+to an end, that child is gone and collected, and no other child is left. Before the fork, the fork waits until the clean-up has begun, so that it is
+made to fork late.
+-}
+givingUp :: LapsePoint -> ParentDeath -> FilePath -> IO ()
+givingUp point strategy marker = do
+    trace <- newTrace
+    looked <- newIORef Nothing
+    self <- getProcessID
+    before <- childrenOf self
+    let (extra, first, look) = case point of
+            BeforeTheFork -> (noHooks{beforeFork = takeMVar (cleaningUp trace)}, throwIO Lapse, \_ -> pure ())
+            DuringTheLook -> (noHooks, pure (), \child -> writeIORef looked (Just child) >> throwIO Lapse)
+    outcome <- try (holdingWith trace strategy extra marker first look (\_ _ -> pure ()))
+    accountFor point trace looked outcome
+    left <- filter (`notElem` before) <$> childrenOf self
+    left `shouldBe` []
+
+accountFor :: LapsePoint -> Trace -> IORef (Maybe ProcessID) -> Either Lapse () -> IO ()
+accountFor point trace looked outcome = do
+    forked <- tryReadMVar (forkedAs trace)
+    settled <- isJust <$> tryReadMVar (cameToAnEnd trace)
+    status <- maybe (pure Nothing) statFields forked
+    seen <- readIORef looked
+    (outcome, isJust forked, settled, status) `shouldBe` (Left Lapse, True, True, Nothing)
+    seen `shouldBe` case point of
+        BeforeTheFork -> Nothing
+        DuringTheLook -> forked
 
 {- | Bring a start to its end and stop what it returned. While it has not returned, a child it forked is killed, stopped or not, as soon as its number is
 known, so that the start can return.
@@ -368,13 +439,6 @@ countThreads :: ParentDeath -> ProcessID -> IO (Int, Bool)
 countThreads strategy child = do
     threads <- length <$> listDirectory ("/proc/" <> show child <> "/task")
     (,) threads <$> isHeld strategy child
-
--- | Ways an example that holds a child can fail while the start is under way: what differs from a run that succeeds.
-lapses :: [(String, Hooks, Int, ProcessID -> IO ())]
-lapses =
-    [ ("giving up before the child is forked", noHooks{beforeFork = threadDelay 1_000_000}, 200_000, \_ -> pure ())
-    , ("a failure while the held child is looked at", noHooks, 10_000_000, \_ -> ioError (userError "the look failed"))
-    ]
 
 {- | The one child of the process that was not there before and is held before its command, waiting that long at most for there to be exactly one;
 none is a failure.
