@@ -13,10 +13,14 @@ Two mechanisms, chosen by 'ParentDeath':
   Linux only. The signal is tied to the parent /thread/ that created the child, not to the process, so the thread that forks is kept for the life of
   the child: with the threaded runtime it is an operating-system thread of its own (@forkOS@) that stays blocked until the child is stopped.
 * 'ParentWatcher': a small guardian process, started next to the child, that notices its own parent change (the launcher died) and kills the
-  child's group. Portable (no foreign call); the platform default wherever the kernel signal does not exist, macOS included. Its limit: the
+  child's group. The platform default wherever the kernel signal does not exist, macOS included. Its limit: the
   guardian is started after the child, so a launcher killed in the instants between the two leaves the child running.
 
 A failure of the parent-death setup, like a failure to execute the command, is reported to the caller as an 'IOException' before the command runs.
+
+Between the fork and the command the child runs no Haskell: all it does there is one C function, so the runtime starts no thread in it and no
+handler of the launcher's runs in it. The command keeps the signals its launcher ignores or blocks, and gets descriptors 0, 1 and 2 only. A command
+given by name is looked for in @PATH@ as the platform's @execvp@ looks.
 -}
 module Cardano.Node.Client.E2E.OwnedProcess (
     Ending (..),

@@ -34,9 +34,11 @@ import Cardano.Node.Client.E2E.OwnedProcess.Internal (
     OwnedProcess,
     ParentDeath (..),
     defaultParentDeath,
+    defaultSearchPath,
     noHooks,
     ownedPid,
     pollOwned,
+    searchCandidates,
     spawnOwnedUsing,
     spawnOwnedWith,
     stopOwned,
@@ -52,9 +54,10 @@ import Data.Either (isRight)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.List (intercalate, isInfixOf, sort)
 import Data.Maybe (isJust, isNothing)
+import GHC.IO.Encoding (getFileSystemEncoding, mkTextEncoding, setFileSystemEncoding)
 import Numeric (readHex)
 import System.Directory (createDirectory, doesDirectoryExist, doesFileExist, findExecutable, getSymbolicLinkTarget, listDirectory, renameFile)
-import System.Environment (getEnvironment, getExecutablePath, lookupEnv, setEnv, unsetEnv)
+import System.Environment (getEnv, getEnvironment, getExecutablePath, lookupEnv, setEnv, unsetEnv)
 import System.Exit (ExitCode (ExitSuccess))
 import System.FilePath (takeFileName, (</>))
 import System.IO (IOMode (WriteMode), openFile)
@@ -245,10 +248,40 @@ spec = do
                 runs [PlainFile, Tool 0o755 script]
             it ("is run by the shell when it is a script that names no interpreter, " <> name) $
                 runs [Tool 0o755 "\"$TOUCH\" \"$MARKER\"\n"]
+            it ("is found past an entry of PATH too long in bytes, though not in letters, " <> name) $
+                withUtf8Names $
+                    withPath [Tool 0o755 script] $ \marker -> do
+                        places <- getEnv "PATH"
+                        -- 2049 letters and 4097 bytes: no directory can have this name
+                        setEnv "PATH" (('/' : replicate 2048 '\233') <> ":" <> places)
+                        devNull <- openFile "/dev/null" WriteMode
+                        bracket (spawnOwnedWith strategy "owned-tool" [] devNull) stopOwned $ \_ ->
+                            appears marker >>= (`shouldBe` True)
+            it ("gets its arguments as they were given, run by the shell too, " <> name) $
+                forM_ ["#!/bin/sh\n", ""] $ \interpreter ->
+                    withPath [Tool 0o755 (interpreter <> "printf '%s|' \"$@\" >\"$MARKER\"\n")] $ \marker -> do
+                        devNull <- openFile "/dev/null" WriteMode
+                        let arguments = ["one", "", "two words", "-x"]
+                        bracket (spawnOwnedWith strategy "owned-tool" arguments devNull) stopOwned $ \_ -> do
+                            let written = (== "one||two words|-x|") <$> (readFile marker >>= \text -> length text `seq` pure text)
+                            appears marker >>= (`shouldBe` True)
+                            timeout 5_000_000 (waitFor written) >>= (`shouldBe` Just ())
             it ("is refused as not permitted when the only file of that name may not be executed, " <> name) $
                 withPath [Tool 0o644 script, EmptyDirectory] $ \marker -> do
                     refused strategy noHooks "owned-tool" ["permission denied"]
                     doesFileExist marker >>= (`shouldBe` False)
+    describe "the files tried for a command, compared as names: none is run" $ do
+        let here = if os == "darwin" then "./tool" else "tool"
+        it "are one for each entry of PATH, in order, the working directory for an empty entry" $
+            searchCandidates "/fallback" (Just "/a::/b:") "tool" >>= (`shouldBe` ["/a/tool", here, "/b/tool", here])
+        it "are those of the platform's default when PATH is unset, and not when it is set and empty" $ do
+            searchCandidates "/d:/e" Nothing "tool" >>= (`shouldBe` ["/d/tool", "/e/tool"])
+            searchCandidates "/d:/e" (Just "") "tool" >>= (`shouldBe` [here])
+        it "start from a default that has /bin and /usr/bin and neither directory of system programs" $ do
+            entries <- words . map (\c -> if c == ':' then ' ' else c) <$> defaultSearchPath
+            filter (`elem` ["/bin", "/usr/bin", "/sbin", "/usr/sbin"]) (sort entries) `shouldBe` ["/bin", "/usr/bin"]
+        it "are the name itself when it has a slash" $
+            searchCandidates "/d" (Just "/a") "./x/tool" >>= (`shouldBe` ["./x/tool"])
     describe "a start that fails says at which step and why" $ do
         it "the session" $
             refused kernelSignal noHooks{inChild = InChildLeadsGroup} "true" ["createSession", "permission denied"]
@@ -497,6 +530,12 @@ currentThread = do
     thread <- takeFileName <$> getSymbolicLinkTarget "/proc/thread-self"
     status <- readFile "/proc/thread-self/status"
     length status `seq` pure (thread, blocked (signalSets status))
+
+-- | Give file names to the system as UTF-8, whatever the locale of the run, and put the encoding back afterwards.
+withUtf8Names :: IO a -> IO a
+withUtf8Names action = do
+    utf8Names <- mkTextEncoding "UTF-8//ROUNDTRIP"
+    bracket getFileSystemEncoding setFileSystemEncoding $ \_ -> setFileSystemEncoding utf8Names >> action
 
 -- | One entry of a @PATH@ under test.
 data Entry

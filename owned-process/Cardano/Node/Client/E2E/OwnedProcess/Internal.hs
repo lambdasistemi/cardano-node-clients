@@ -21,10 +21,14 @@ Two mechanisms, chosen by 'ParentDeath':
   Linux only. The signal is tied to the parent /thread/ that created the child, not to the process, so the thread that forks is kept for the life of
   the child: with the threaded runtime it is an operating-system thread of its own (@forkOS@) that stays blocked until the child is stopped.
 * 'ParentWatcher': a small guardian process, started next to the child, that notices its own parent change (the launcher died) and kills the
-  child's group. Portable (no foreign call); the platform default wherever the kernel signal does not exist, macOS included. Its limit: the
+  child's group. The platform default wherever the kernel signal does not exist, macOS included. Its limit: the
   guardian is started after the child, so a launcher killed in the instants between the two leaves the child running.
 
 A failure of the parent-death setup, like a failure to execute the command, is reported to the caller as an 'IOException' before the command runs.
+
+Between the fork and the command the child runs no Haskell: all it does there is one C function, so the runtime starts no thread in it and no
+handler of the launcher's runs in it. The command keeps the signals its launcher ignores or blocks, and gets descriptors 0, 1 and 2 only. A command
+given by name is looked for in @PATH@ as the platform's @execvp@ looks.
 -}
 module Cardano.Node.Client.E2E.OwnedProcess.Internal (
     Hooks (..),
@@ -36,6 +40,8 @@ module Cardano.Node.Client.E2E.OwnedProcess.Internal (
     noHooks,
     ownedPid,
     pollOwned,
+    defaultSearchPath,
+    searchCandidates,
     spawnOwned,
     spawnOwnedUsing,
     spawnOwnedWith,
@@ -44,27 +50,35 @@ module Cardano.Node.Client.E2E.OwnedProcess.Internal (
 
 import Control.Concurrent (forkIO, forkOS, rtsSupportsBoundThreads, threadDelay)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, takeMVar, tryPutMVar)
-import Control.Exception (BlockedIndefinitelyOnMVar (..), IOException, SomeException, catch, mask_, onException, try, uninterruptibleMask_)
-import Control.Monad (forM_, forever, unless, void, when)
+import Control.Exception (BlockedIndefinitelyOnMVar (..), IOException, SomeException, bracket, catch, mask_, onException, try, uninterruptibleMask_)
+import Control.Monad (filterM, forM_, forever, unless, void, when)
 import Data.IORef (IORef, atomicModifyIORef', modifyIORef', newIORef, writeIORef)
-import Data.Maybe (isJust)
+import Data.Int (Int32)
+import Data.Maybe (fromMaybe, isJust)
+import Foreign.C.Error (Errno (..), errnoToIOError, throwErrnoIfMinus1)
+import Foreign.C.String (CString)
+import Foreign.C.Types (CInt (..), CSize (..))
+import Foreign.Marshal.Alloc (alloca, allocaBytes)
+import Foreign.Marshal.Array (withArray0)
+import Foreign.Marshal.Utils (fromBool, withMany)
+import Foreign.Ptr (Ptr, nullPtr)
+import Foreign.Storable (peek, peekByteOff)
+import GHC.Foreign qualified as Encoded
+import GHC.IO.Encoding (getFileSystemEncoding)
+import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
-import System.IO (Handle, hClose, hGetChar, hGetContents', hPutStr, hWaitForInput)
+import System.IO (Handle, hClose, hGetBuf, hGetContents', hPutStr, hSetBinaryMode)
 import System.Posix.IO (
     FdOption (CloseOnExec),
     closeFd,
     createPipe,
-    dupTo,
     fdToHandle,
     handleToFd,
     setFdOption,
-    stdError,
-    stdOutput,
  )
+import System.Posix.Internals (withFilePath)
 import System.Posix.Process (
-    createProcessGroupFor,
     createSession,
-    executeFile,
     exitImmediately,
     forkProcess,
     getParentProcessID,
@@ -72,26 +86,87 @@ import System.Posix.Process (
     getProcessStatus,
  )
 import System.Posix.Process qualified as Process (ProcessStatus (..))
-import System.Posix.Signals (Signal, nullSignal, raiseSignal, sigKILL, sigSTOP, sigTERM, signalProcess, signalProcessGroup)
-import System.Posix.Types (Fd, ProcessID)
+import System.Posix.Signals (Signal, nullSignal, sigKILL, sigTERM, signalProcess, signalProcessGroup)
+import System.Posix.Types (CPid (..), Fd (..), ProcessID)
 
-#if defined(linux_HOST_OS) && !defined(NODE_CLIENTS_NO_PRCTL)
-import Foreign.C.Error (throwErrnoIfMinus1_)
-import Foreign.C.Types (CInt (..), CULong (..))
+-- the whole child, from the fork to the exec; @safe@, so that garbage collection does not wait for the fork
+foreign import ccall safe "owned_spawn"
+    c_spawn ::
+        Ptr CString ->
+        Ptr CString ->
+        Fd ->
+        Fd ->
+        Fd ->
+        Fd ->
+        Fd ->
+        CInt ->
+        CInt ->
+        ProcessID ->
+        CInt ->
+        CInt ->
+        Ptr CInt ->
+        IO ProcessID
 
-foreign import ccall unsafe "prctl"
-    c_prctl :: CInt -> CULong -> CULong -> CULong -> CULong -> IO CInt
+foreign import ccall unsafe "owned_default_path"
+    c_defaultPath :: CString -> CSize -> IO ()
 
--- | @prctl(PR_SET_PDEATHSIG, signal)@: the kernel sends the signal to this process when its parent thread ends. Fails with the system's error.
-setParentDeathSignal :: Int -> IO ()
-setParentDeathSignal signal =
-    throwErrnoIfMinus1_ "prctl(PR_SET_PDEATHSIG)" (c_prctl 1 (fromIntegral signal) 0 0 0)
+-- | The search path the platform's @execvp@ uses when @PATH@ is unset.
+defaultSearchPath :: IO String
+defaultSearchPath = do
+    encoding <- getFileSystemEncoding
+    allocaBytes 4096 $ \buffer -> do
+        c_defaultPath buffer 4096
+        Encoded.peekCString encoding buffer
+
+{- | The files to try for a command, in order, given the platform's default search path and the value of @PATH@. A command with a @/@ is itself; an
+empty entry is the working directory; an entry too long to be a directory is passed over, its length counted in the bytes the file system gets.
+-}
+searchCandidates :: String -> Maybe String -> FilePath -> IO [FilePath]
+searchCandidates fallback path command
+    | null command || '/' `elem` command = pure [command]
+    | otherwise = do
+        encoding <- getFileSystemEncoding
+        let bytes text = Encoded.withCStringLen encoding text (pure . snd)
+        map candidate <$> filterM (fits bytes) (entries (fromMaybe fallback path))
+  where
+    entries text = case break (== ':') text of
+        (entry, []) -> [entry]
+        (entry, _ : rest) -> entry : entries rest
+#if defined(darwin_HOST_OS)
+    fits bytes entry = do
+        place <- bytes (if null entry then "." else entry)
+        named <- bytes command
+        pure (place + named + 2 <= 1024)
+    candidate entry = (if null entry then "." else entry) <> "/" <> command
 #else
--- | There is no kernel parent-death signal on this platform: the request fails, so the caller learns it before the command runs.
-setParentDeathSignal :: Int -> IO ()
-setParentDeathSignal _ =
-    ioError (userError "the kernel parent-death signal is not available on this platform")
+    fits bytes entry = (< 4096) <$> bytes entry
+    candidate entry = if null entry then command else entry <> "/" <> command
 #endif
+
+-- | The words for a child that gave up at a step, with the system's error where the step has one.
+startFailure :: FilePath -> Int32 -> Int32 -> String
+startFailure command step number = show $ case step of
+    1 -> system "createSession" Nothing
+    2 -> system "prctl(PR_SET_PDEATHSIG)" Nothing
+    3 -> userError "the kernel parent-death signal is not available on this platform"
+    4 -> userError "the launcher ended before the command started"
+    5 -> userError "the launcher ended before supervision was established"
+    6 -> userError "the launcher closed the start signal before supervision was established"
+    7 -> userError "unexpected start signal"
+    8 -> system "createProcessGroupFor" Nothing
+    9 -> system "dupTo" Nothing
+    10 -> system "close_range" Nothing
+    11 -> system "fcntl(F_GETFD)" Nothing
+    12 -> system "fcntl(F_SETFD)" Nothing
+    13 -> system "fcntl(F_DUPFD_CLOEXEC)" Nothing
+    14 -> system "poll" Nothing
+    15 -> system "read" Nothing
+    16 -> system "sigaction" Nothing
+    17 -> system "sigprocmask" Nothing
+    18 -> system "executeFile" (Just command)
+    _ -> userError ("the child gave up at an unknown step " <> show step)
+  where
+    system what = errnoToIOError what (Errno (fromIntegral number)) Nothing
 
 -- | How a child is made to die with the process that started it.
 data ParentDeath
@@ -214,8 +289,9 @@ ownFd (Ownership stack) fd = do
             wasOpen <- atomicModifyIORef' open (False,)
             when wasOpen (closeFd fd)
         convert = do
+            handle <- fdToHandle fd
             writeIORef open False
-            fdToHandle fd
+            pure handle
     modifyIORef' stack (closeOnce :)
     pure OwnedFd{ownedFd = fd, closeOwned = closeOnce, handOver = convert}
 
@@ -264,37 +340,40 @@ spawnOwnedUsing strategy hooks command args logH = do
             setFdOption (ownedFd reportW) CloseOnExec True
             -- the start signal: the child runs the command only after a byte arrives here
             (goR, goW) <- ownPipe ownership
+            candidates <- do
+                fallback <- defaultSearchPath
+                path <- lookupEnv "PATH"
+                searchCandidates fallback path command
+            let withStrings strings continue = withMany withFilePath strings (\pointers -> withArray0 nullPtr pointers continue)
+                (watch, deathSignal) = case strategy of
+                    ParentWatcher -> (True, 0)
+                    ParentDeathSignal signal -> (False, signal)
+                inChildCode = case inChild hooks of
+                    InChildNothing -> 0
+                    InChildLeadsGroup -> 1
+                    InChildStops -> 2
             beforeFork hooks
-            pid <- mask_ $ do
-                forked <- forkProcess $ do
-                    closeFd (ownedFd reportR)
-                    closeFd (ownedFd goW)
-                    outcome <- try @IOException $ do
-                        -- a failure of this, of the session or of the parent-death setup is reported like a failed exec
-                        when (inChild hooks == InChildLeadsGroup) (getProcessID >>= void . createProcessGroupFor)
-                        void createSession
-                        when (inChild hooks == InChildStops) (raiseSignal sigSTOP)
-                        case strategy of
-                            ParentDeathSignal signal -> setParentDeathSignal signal
-                            ParentWatcher -> pure ()
-                        -- the parent may have died between the fork and the setup: then nothing would ever signal this child
-                        now <- getParentProcessID
-                        when (now /= parent) (ioError (userError "the launcher ended before the command started"))
-                        case strategy of
-                            ParentWatcher -> waitForStart (ownedFd goR) parent
-                            ParentDeathSignal _ -> closeFd (ownedFd goR)
-                        void (dupTo logFd stdOutput)
-                        void (dupTo logFd stdError)
-                        closeFd logFd
-                        executeFile command True args Nothing :: IO ()
-                    case outcome of
-                        Left e -> do
-                            reportHandle <- fdToHandle (ownedFd reportW)
-                            hPutStr reportHandle (show e)
-                            hClose reportHandle
-                        Right () -> pure ()
-                    exitImmediately (ExitFailure 127)
+            pid <- mask_ $ alloca $ \maskError -> do
+                forked <- withStrings (command : args) $ \argv -> withStrings candidates $ \files ->
+                    throwErrnoIfMinus1 "forkProcess" $
+                        c_spawn
+                            argv
+                            files
+                            (ownedFd logOwned)
+                            (ownedFd reportR)
+                            (ownedFd reportW)
+                            (ownedFd goR)
+                            (ownedFd goW)
+                            (fromBool watch)
+                            (fromIntegral deathSignal)
+                            parent
+                            inChildCode
+                            (fromBool (closeByLoop hooks))
+                            maskError
                 ownChild ownership forked
+                -- raised with the child owned, so that it is cleaned up
+                unrestored <- peek maskError
+                unless (unrestored == 0) $ ioError (errnoToIOError "pthread_sigmask" (Errno unrestored) Nothing Nothing)
                 pure forked
             afterFork hooks pid
             closeOwned logOwned
@@ -308,9 +387,15 @@ spawnOwnedUsing strategy hooks command args logH = do
                 goHandle <- handOver goW
                 hPutStr goHandle "G"
                 hClose goHandle
-            reportHandle <- handOver reportR
-            problem <- hGetContents' reportHandle
-            hClose reportHandle
+            -- a record of two words, or nothing: nothing is a started command
+            problem <- bracket (handOver reportR) hClose $ \reportHandle -> do
+                hSetBinaryMode reportHandle True
+                allocaBytes 9 $ \record -> do
+                    count <- hGetBuf reportHandle record 9
+                    case count of
+                        0 -> pure ""
+                        8 -> startFailure command <$> peekByteOff record 0 <*> peekByteOff record 4
+                        _ -> pure "the child's report was cut short"
             if null problem
                 then do
                     -- the children now belong to the owned process
@@ -361,23 +446,6 @@ spawnOwnedUsing strategy hooks command args logH = do
     case outcome of
         Right (pid, guardian) -> pure OwnedProcess{ownedPid = pid, ownedGuardian = guardian, ownedRelease = release, ownedEnding = ending}
         Left problem -> ioError (userError ("cannot start " <> command <> ": " <> problem))
-
--- | The child waits for the launcher's start byte, ending without running the command if the launcher is gone or closes the pipe first.
-waitForStart :: Fd -> ProcessID -> IO ()
-waitForStart goR launcher = do
-    goHandle <- fdToHandle goR
-    let loop = do
-            now <- getParentProcessID
-            when (now /= launcher) (ioError (userError "the launcher ended before supervision was established"))
-            input <- try @IOException (hWaitForInput goHandle 100)
-            case input of
-                Left _ -> ioError (userError "the launcher closed the start signal before supervision was established")
-                Right False -> loop
-                Right True -> do
-                    byte <- hGetChar goHandle
-                    unless (byte == 'G') (ioError (userError "unexpected start signal"))
-    loop
-    hClose goHandle
 
 -- | Kill the child, and its group once it has one.
 killTarget :: ProcessID -> IO ()

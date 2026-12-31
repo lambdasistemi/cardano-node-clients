@@ -145,6 +145,8 @@ library owned-process-internal
   hs-source-dirs:   owned-process
   default-language: GHC2021
   exposed-modules:  Cardano.Node.Client.E2E.OwnedProcess.Internal
+  c-sources:        owned-process/cbits/owned_spawn.c
+  cc-options:       -Wall -Wextra
   build-depends:
     , base
     , unix
